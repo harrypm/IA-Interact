@@ -138,6 +138,51 @@ back 23 s later: all 10 fields match exactly. Probe file deleted (204).
 
 Tests: new `tests/test_s3.py` + `RetryAndCreateTests` -> **69 tests OK**.
 
+## Round 3 (2026-12-10): collection editing + lookup
+
+> metadata editing of collections does not work, also there is no lookup feature for selecting collections...
+
+Rounds 1+2 were committed (fb2ad0c) and released as **v1.3.0** (aa9ef56) on the user's request first.
+
+Live probe (item `ia-interact-coll-20261210-061635`, collection `[test_collection, community]`):
+
+| Patch | archive.org answer |
+|---|---|
+| replace with `opensource_media` (drops both) | 400 `Not authorized to remove collection(s)` |
+| replace with `[test_collection, community, opensource_media]` | 200, listed after 60 s |
+| replace with `[opensource_media, community]` | 400 `Not authorized to remove collection(s)` |
+| add `no_such_collection_zzz9` | 400 `Collection "..." not found` |
+| add `prelinger` | 400 `Not authorized to add collection(s)` |
+
+Cause of the bug: the dialog's collection combobox replaced the whole value when an entry was picked
+-> a removal -> 400, and the all-or-nothing patch took every other edited field down with it.
+
+Fix: collections add-only in EditRepositoryDialog (read-only current list + Add Collection... /
+Undo Added); new `CollectionPickerDialog` (community defaults, `ia_metadata.search_collections` via
+advancedsearch `mediatype:collection`, Use Typed Identifier, Open in Browser), also behind Find... in
+Create Repository; Apply sends collection ops as their own request
+(`ia_metadata.split_collection_operations`) and keeps only the refused part pending.
+Tests: **72 OK**.
+
+## Round 4 (2026-12-10): sanity check, installers, v1.3.1
+
+> sanity check outher features, then commit push and cut a new release, also make a .deb and .exe installer version
+
+- Sanity check: new `tests/test_gui_smoke.py` (every dialog opens/closes, menus, download of a folder,
+  local list + folder/flat views + keep-folder toggle, drafts save/apply, remote flat view + context
+  menus in both modes, launcher `--version` / `--help`). Suite: **79 tests OK**; `gui_loadtest.py`
+  PASS in `--skip-existing` and `--offline-start` modes.
+- Bug found by it: drafts did not store the empty-folder flag -> applying a draft turned an empty
+  folder row into a "missing file". Fixed (flag saved; directories recognised for older drafts).
+- Windows installer: `packaging/windows/ia-interact.iss` (Inno Setup 6; per-user by default, Start
+  menu, optional desktop icon, uninstaller). Built locally: `release/ia-interact-windows-x86_64-setup.exe`
+  15.3 MB; silent install to a temp dir (exit 0, exe + uninstaller present) and silent uninstall
+  (exit 0, exe removed) both verified here.
+- `.deb`: `scripts/build-deb.sh` (/opt/ia-interact + /usr/bin launcher + desktop entry + icon,
+  amd64/arm64). No dpkg on this machine: verified in CI (apt install, `ia-interact --version`, remove).
+- CI: both built + install-tested in `build-binaries.yml`; artifacts now upload `release/*`;
+  `release.yml` attaches `*.deb`; RELEASE_NOTES download table links the new files (validated at release).
+
 ## Not done / open
 
 - Awaiting the user's real-world GUI check (global rule: human confirm) - nothing committed or pushed.

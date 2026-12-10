@@ -93,6 +93,29 @@ jobs:
           chmod +x scripts/build-appimage.sh
           APPIMAGE_ARCH=${{ matrix.linux_appimage_arch }} scripts/build-appimage.sh
 
+      # .deb for Debian/Ubuntu/Mint, built from the same PyInstaller binary
+      # the AppImage wraps. It is installed on the runner (apt resolves the
+      # declared dependencies) and started once, so a package that does not
+      # install or run fails the build here.
+      - name: Build and verify Linux .deb
+        if: matrix.platform == 'linux'
+        run: |
+          chmod +x scripts/build-deb.sh
+          DEB_ARCH=${{ matrix.linux_appimage_arch }} scripts/build-deb.sh
+          DEB="release/ia-interact-linux-${{ matrix.linux_appimage_arch }}.deb"
+          dpkg-deb --info "${DEB}"
+          dpkg-deb --contents "${DEB}"
+          sudo apt-get update -qq
+          sudo apt-get install -y "./${DEB}"
+          EXPECTED="$(python -c 'from version import __version__; print(__version__)')"
+          INSTALLED="$(ia-interact --version)"
+          echo "installed reports: ${INSTALLED}"
+          echo "${INSTALLED}" | grep -F "${EXPECTED}"
+          test -f /usr/share/applications/ia-interact.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/ia-interact.png
+          sudo apt-get remove -y ia-interact
+          test ! -e /opt/ia-interact/ia-interact
+
       - name: Build Windows .exe
         if: matrix.platform == 'windows'
         shell: pwsh
@@ -103,6 +126,38 @@ jobs:
           pyinstaller --clean --onefile --windowed --collect-all tkinterdnd2 --add-data "assets/icons/internet-archive.png;assets/icons" --name ia-interact --icon assets/icons/internet-archive.ico ia-interact.py
           New-Item -ItemType Directory -Path release -Force | Out-Null
           Copy-Item dist/ia-interact.exe "release/ia-interact-windows-${{ matrix.windows_arch_suffix }}.exe"
+
+      # Installer (Inno Setup): Start-menu entry, optional desktop icon,
+      # uninstaller, per-user by default. It is installed silently on the
+      # runner and uninstalled again, so a broken installer fails the build.
+      - name: Build and verify Windows installer
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          function Find-Iscc {
+            @("${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe", "$env:ProgramFiles/Inno Setup 6/ISCC.exe") |
+              Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw "Inno Setup (ISCC.exe) not found" }
+          $version = python -c "from version import __version__; print(__version__)"
+          & $iscc /Q "/DAppVersion=$version" "/DArch=${{ matrix.windows_arch_suffix }}" packaging/windows/ia-interact.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $setup = "release/ia-interact-windows-${{ matrix.windows_arch_suffix }}-setup.exe"
+          if (-not (Test-Path $setup)) { throw "installer not produced: $setup" }
+          $target = Join-Path $env:RUNNER_TEMP "ia-interact-install-test"
+          $install = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/NOICONS","/DIR=`"$target`"" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "silent install failed with exit code $($install.ExitCode)" }
+          if (-not (Test-Path (Join-Path $target "ia-interact.exe"))) { throw "installed exe missing" }
+          Get-ChildItem $target | Select-Object Name, Length
+          $uninstall = Start-Process -FilePath (Join-Path $target "unins000.exe") -ArgumentList "/VERYSILENT","/NORESTART" -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "silent uninstall failed with exit code $($uninstall.ExitCode)" }
+          Start-Sleep -Seconds 3
+          if (Test-Path (Join-Path $target "ia-interact.exe")) { throw "uninstall left the exe behind" }
       - name: Build macOS .icns icon
         if: matrix.platform == 'macos'
         run: |
@@ -148,5 +203,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_path }}
+          # everything the job put in release/: the portable build plus the
+          # .deb (Linux) or the -setup.exe installer (Windows)
+          path: release/*
           if-no-files-found: error

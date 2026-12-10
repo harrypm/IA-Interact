@@ -210,3 +210,65 @@ def read_task_summary(identifier, access_key, secret_key, proxies=None, timeout=
         return None
     summary = (payload.get("value") or {}).get("summary")
     return summary if isinstance(summary, dict) else None
+
+
+def search_collections(query, proxies=None, rows=60, timeout=(10, 40)):
+    """Find archive.org collections by title or identifier.
+
+    Returns (results, error); results are {"identifier", "title",
+    "item_count"} dicts, largest collections first. Whether the account may
+    ADD an item to a collection is decided by archive.org when the change is
+    written (it answers "Not authorized to add collection(s)" otherwise).
+    """
+    if requests is None:
+        return [], "requests unavailable"
+    words = " ".join(str(query or "").replace('"', " ").replace("(", " ").replace(")", " ").split())
+    if not words:
+        return [], "Type part of a collection's name or identifier."
+    token = "".join(c for c in words.replace(" ", "") if c.isalnum() or c in "_-.")
+    lucene = f"mediatype:collection AND (title:({words})"
+    if token:
+        lucene += f" OR identifier:(*{token}*)"
+    lucene += ")"
+    try:
+        response = requests.get(
+            "https://archive.org/advancedsearch.php",
+            params={"q": lucene, "fl[]": ["identifier", "title", "item_count"],
+                    "rows": rows, "sort[]": "item_count desc", "output": "json"},
+            timeout=timeout, proxies=proxies,
+        )
+    except requests.RequestException as exc:
+        return [], "Collection search failed: %s" % exc
+    if response.status_code != 200:
+        return [], "Collection search failed: %s %s" % (response.status_code, response.reason)
+    try:
+        docs = (response.json().get("response") or {}).get("docs") or []
+    except (ValueError, AttributeError):
+        return [], "Collection search returned a non-API response."
+    results = []
+    for doc in docs:
+        identifier = doc.get("identifier")
+        if not identifier:
+            continue
+        title = doc.get("title")
+        if isinstance(title, list):
+            title = title[0] if title else ""
+        try:
+            count = int(doc.get("item_count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        results.append({"identifier": identifier, "title": str(title or ""), "item_count": count})
+    return results, None
+
+
+def split_collection_operations(operations):
+    """(collection ops, all other ops) of a JSON-Patch list.
+
+    Collection changes are written as their own request: archive.org may
+    refuse them ("Not authorized to add/remove collection(s)", live-verified
+    2026-12-10) and a patch is all-or-nothing, so one refused collection
+    would otherwise discard every other field edited with it.
+    """
+    collection = [op for op in operations if op.get("path") == "/collection"]
+    others = [op for op in operations if op.get("path") != "/collection"]
+    return collection, others

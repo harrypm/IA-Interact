@@ -11,6 +11,11 @@ Use this script to list files, upload files, download files, delete files, move 
 
 See [Releases](https://github.com/harrypm/IA-Interact/releases) for self-contained binary's for Windows/macOS/Linux for X86 and ARM64
 
+- **Windows:** `ia-interact-windows-<arch>-setup.exe` is an installer (Start-menu entry, optional desktop icon, uninstaller; installs for the current user without admin rights). `ia-interact-windows-<arch>.exe` is the portable single file.
+- **Debian / Ubuntu / Mint:** `sudo apt install ./ia-interact-linux-x86_64.deb` (or `-aarch64.deb`). It installs to `/opt/ia-interact`, adds the `ia-interact` command and an application-menu entry; remove it with `sudo apt remove ia-interact`.
+- **Other Linux:** the `.AppImage` runs without installing (`chmod +x` first).
+- **macOS:** unzip `ia-interact-macos-universal.app.zip` and move the app to Applications.
+
 
 ## GUI
 
@@ -350,6 +355,7 @@ Edit mode changes an existing repository without touching archive.org until you 
 - Turn it on with **Edit Repository** (account bar), the **Edit mode** box under Repository Files, or right-click -> **Edit Mode...**. It needs a loaded repository and your S3 keys.
 - Select files or folders in the tree and use the **Delete Selected**, **Rename...** and **Move...** buttons under it (several rows or whole folders at once), or use the right-click menu.
 - Right-click a **file**: **Rename** (F2), **Move To...**, **Replace With Local File...**, **Delete** (Del). Right-click a **folder**: **Rename Folder**, **Move Folder To...**, **Upload Files / a Folder Into This Folder**, **New Subfolder**, **Delete Folder**. With several rows selected: **Move Selected To...** / **Delete Selected**. **Edit Metadata...** opens the metadata editor (title, description, subject tags, collections, creator, date, language, license and every other key, one row per value).
+- **Collections** in Edit Metadata are add-only: the item's current collections are shown, and **Add Collection...** opens a lookup (search archive.org collections by name or identifier, or pick a community collection). archive.org lets an account add an item to collections it has rights to, but does not let it remove a collection (`Not authorized to remove collection(s)`); that needs an archive.org admin. A collection change is sent separately from the other fields, so if archive.org refuses it the rest of the edit is still saved. Create Repository has the same lookup behind **Find...**.
 - The tree shows the item as it will look after Apply: renamed/moved files at their new path (`<- from old/path`), replacements (`replace with file.ext`), new uploads (`+ upload file.ext`), deletions (`[delete]`, red) and new empty folders. Every change is listed under **Pending changes**; **Undo Selected** removes single changes, **Discard All** drops everything.
 - **Apply N Changes** shows the full list for review, with **Keep backups of replaced/deleted files (history/)** and **Derive** options, then sends the changes in a safe order: deletes, moves (in dependency order), replacements, new uploads, metadata. Failed changes stay pending so they can be retried; the Status panel says what failed and why.
 - archive.org only lists a change after its task finishes (often a minute, sometimes much longer). Applied changes show as `processing on archive.org` until then, and the list refreshes itself every 30 s. Files still processing cannot be edited yet: archive.org refuses to copy (move/rename) a file it has not finished processing.

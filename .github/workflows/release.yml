@@ -205,6 +205,7 @@ jobs:
           make_latest: ${{ inputs.make_latest && 'true' || 'false' }}
           files: |
             release-assets/**/*.AppImage
+            release-assets/**/*.deb
             release-assets/**/*.exe
             release-assets/**/*.app.zip
             release-assets/gui-screenshots/*.png

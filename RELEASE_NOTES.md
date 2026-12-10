@@ -15,6 +15,13 @@ A native desktop client for uploading, downloading and managing Internet Archive
 
 ## New in @TAG@
 
+- **Collection editing fixed + collection lookup** — Edit Metadata no longer fails when the collection field is touched: collections are add-only (archive.org refuses removals for normal accounts), picked through a new **Add Collection...** lookup that searches archive.org collections by name or identifier. A refused collection no longer discards the other edited fields. Create Repository has the same lookup behind **Find...**.
+
+- **Installers** — a Windows installer (`-setup.exe`: Start-menu entry, optional desktop icon, uninstaller, no admin rights needed) and a Debian/Ubuntu package (`.deb`: `sudo apt install ./ia-interact-linux-x86_64.deb`), next to the portable builds.
+- **Drafts keep empty folders** — applying a draft no longer turns an empty folder row into a "missing file".
+
+### In v1.3.0
+
 - **Edit mode** — a proper way to change an existing repository: rename, move, replace, delete, upload into folders, new folders and metadata edits are **staged** in a Pending changes list (with per-change Undo) and only sent when you click **Apply**, after a review screen. The tree shows the item as it will look afterwards; applied changes show as *processing* until archive.org lists them. Outside Edit mode the repository view is read-only.
 - **Upload log now drives Skip existing (#18)** — each file's outcome is written to `uploads-log.txt` the moment it finishes, with size and the MD5 archive.org confirmed; Skip existing reads it back, so files archive.org is still processing are no longer re-uploaded and re-logged. FAILED lines never cause a skip.
 - **Overwriting is explicit (#16)** — the target folder has its own full-width **Upload to** row with a live "Files land at" preview; right-click a repository folder → **Upload Into This Folder**; uploads that would replace different files already on the item list them first (Replace / Skip / Cancel), keeping backups in `history/` by default.
@@ -54,10 +61,10 @@ A native desktop client for uploading, downloading and managing Internet Archive
 
 | Platform | Download |
 |---|---|
-| Windows x86_64 | [ia-interact-windows-x86_64.exe](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-windows-x86_64.exe) |
-| Windows ARM64 | [ia-interact-windows-arm64.exe](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-windows-arm64.exe) |
-| Linux x86_64 | [ia-interact-linux-x86_64.AppImage](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-linux-x86_64.AppImage) |
-| Linux ARM64 | [ia-interact-linux-aarch64.AppImage](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-linux-aarch64.AppImage) |
+| Windows x86_64 | Installer: [ia-interact-windows-x86_64-setup.exe](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-windows-x86_64-setup.exe) · Portable: [ia-interact-windows-x86_64.exe](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-windows-x86_64.exe) |
+| Windows ARM64 | Installer: [ia-interact-windows-arm64-setup.exe](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-windows-arm64-setup.exe) · Portable: [ia-interact-windows-arm64.exe](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-windows-arm64.exe) |
+| Linux x86_64 | Debian/Ubuntu: [ia-interact-linux-x86_64.deb](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-linux-x86_64.deb) · Portable: [ia-interact-linux-x86_64.AppImage](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-linux-x86_64.AppImage) |
+| Linux ARM64 | Debian/Ubuntu: [ia-interact-linux-aarch64.deb](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-linux-aarch64.deb) · Portable: [ia-interact-linux-aarch64.AppImage](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-linux-aarch64.AppImage) |
 | macOS (Apple Silicon + Intel) | [ia-interact-macos-universal.app.zip](https://github.com/harrypm/IA-Interact/releases/download/@TAG@/ia-interact-macos-universal.app.zip) |
 
 ## Notes

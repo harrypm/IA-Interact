@@ -65,6 +65,7 @@ class FakeIA:
         self.fail_next_puts = 0
         self.slowdown_next_puts = 0
         self.always_fail = set()
+        self.forbidden_collections = {"prelinger"}
         self.cancel_after_puts = None
         self.cancel_event = None
 
@@ -85,6 +86,10 @@ class FakeIA:
     def get(self, url, params=None, headers=None, **kw):
         if "s3.us.archive.org" in url and params and params.get("check_limit"):
             return FakeResponse(payload={"over_limit": 0, "detail": {}})
+        if "advancedsearch.php" in url:
+            docs = [{"identifier": "vhsvault", "title": "The VHS Vault", "item_count": 133830},
+                    {"identifier": "vhskids", "title": ["Kid's Shows on VHS"], "item_count": 14446}]
+            return FakeResponse(payload={"response": {"numFound": len(docs), "docs": docs}})
         if "services/tasks.php" in url:
             if not (headers or {}).get("Authorization"):
                 return FakeResponse(401, "Unauthorized", payload={"success": False})
@@ -153,6 +158,18 @@ class FakeIA:
             if key == "mediatype":
                 return FakeResponse(400, "Bad Request",
                                     payload={"success": False, "error": "Not authorized to update mediatype"})
+            if key == "collection":
+                # live-verified 2026-12-10: add-only, and only where authorized
+                current = self.metadata.get("collection") or []
+                current = current if isinstance(current, list) else [current]
+                wanted = op.get("value") or []
+                wanted = wanted if isinstance(wanted, list) else [wanted]
+                if any(c not in wanted for c in current):
+                    return FakeResponse(400, "Bad Request", payload={
+                        "success": False, "error": "Not authorized to remove collection(s)"})
+                if any(c in self.forbidden_collections for c in wanted):
+                    return FakeResponse(400, "Bad Request", payload={
+                        "success": False, "error": "Not authorized to add collection(s)"})
         for op in ops:
             key = op["path"][1:]
             if op["op"] == "remove":
@@ -559,6 +576,74 @@ class EditModeTests(GuiTestBase):
             self.assertTrue(root.winfo_exists())  # user said no: still open
         finally:
             gui.messagebox.askyesno = lambda *a, **k: True
+
+    def _open_metadata_dialog(self):
+        dialog = gui.EditRepositoryDialog(self.root, identifier=ITEM, plan=self.root.edit_plan)
+        self.pump(lambda: str(dialog.stage_button["state"]) == "normal")
+        return dialog
+
+    def _apply(self):
+        original_show = gui.ApplyChangesDialog.show
+        gui.ApplyChangesDialog.show = lambda dialog: (dialog.destroy(), True)[1]
+        try:
+            self.root._edit_apply()
+            self.pump(lambda: self.root._edit_apply_running)
+            self.wait_idle()
+        finally:
+            gui.ApplyChangesDialog.show = original_show
+
+    def test_collection_is_add_only_and_saved(self):
+        root, fake = self.root, self.fake
+        fake.metadata["collection"] = ["test_collection", "community"]
+        root._enter_edit_mode()
+        dialog = self._open_metadata_dialog()
+        original_show = gui.CollectionPickerDialog.show
+        gui.CollectionPickerDialog.show = lambda picker: (picker.destroy(), "opensource_media")[1]
+        try:
+            dialog._add_collection()
+        finally:
+            gui.CollectionPickerDialog.show = original_show
+        self.assertIn("+ opensource_media (to add)", dialog.collection_var.get())
+        dialog._stage()
+        ops = root.edit_plan.metadata["operations"]
+        self.assertEqual(ops, [{"op": "replace", "path": "/collection",
+                                "value": ["test_collection", "community", "opensource_media"]}])
+        self._apply()
+        self.assertEqual(fake.metadata["collection"], ["test_collection", "community", "opensource_media"])
+        self.assertIsNone(root.edit_plan.metadata)
+
+    def test_refused_collection_does_not_sink_other_fields(self):
+        root, fake = self.root, self.fake
+        fake.metadata["collection"] = ["test_collection", "community"]
+        fake.metadata["title"] = "Before"
+        root._enter_edit_mode()
+        dialog = self._open_metadata_dialog()
+        dialog.title_var.set("After")
+        dialog._added_collections = ["prelinger"]   # not ours: archive.org refuses it
+        dialog._stage()
+        self.clear_status()
+        self._apply()
+        self.assertEqual(fake.metadata["title"], "After")                       # saved anyway
+        self.assertEqual(fake.metadata["collection"], ["test_collection", "community"])
+        status = self.status()
+        self.assertIn("Collections NOT saved", status)
+        self.assertIn("Not authorized to add collection(s)", status)
+        remaining = root.edit_plan.metadata["operations"]
+        self.assertEqual([op["path"] for op in remaining], ["/collection"])     # only this is still pending
+
+    def test_collection_picker_search(self):
+        root = self.root
+        picker = gui.CollectionPickerDialog(root)
+        self.assertIn("opensource_media", [r["identifier"] for r in picker._results])  # community defaults
+        picker.query_var.set("vhs")
+        picker._search()
+        self.pump(lambda: not picker._searching)
+        self.assertEqual([r["identifier"] for r in picker._results], ["vhsvault", "vhskids"])
+        self.assertIn("The VHS Vault", picker.listbox.get(0))
+        picker.listbox.selection_clear(0, "end")
+        picker.listbox.selection_set(1)
+        picker._use_selected()
+        self.assertEqual(picker.result, "vhskids")
 
     def test_leave_edit_mode_with_changes_asks(self):
         root = self.root

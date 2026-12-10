@@ -1786,6 +1786,7 @@ class IAInteractGUI(tk.Tk):
                     "local_path": entry["local_path"],
                     "rel": entry["rel"],
                     "folder_root": entry.get("folder_root"),
+                    "empty_folder": bool(entry.get("empty_folder")),
                 }
                 for entry in self.local_files
             ],
@@ -1815,18 +1816,27 @@ class IAInteractGUI(tk.Tk):
         self.repo_var.set(data.get("repo", ""))
         self.target_directory_var.set(data.get("target_directory", "uploads"))
         self.keep_folder_name_var.set(bool(data.get("keep_folder_name", True)))
-        self.local_files = [
-            {
+        self.local_files = []
+        for entry in data.get("local_files", []):
+            if not isinstance(entry, dict) or not entry.get("local_path"):
+                continue
+            restored = {
                 "local_path": entry["local_path"],
                 "rel": entry.get("rel", os.path.basename(entry["local_path"])),
                 "folder_root": entry.get("folder_root"),
             }
-            for entry in data.get("local_files", [])
-            if isinstance(entry, dict) and entry.get("local_path")
-        ]
+            # Empty-folder rows (issue #10) must come back as folder rows.
+            # Drafts saved before v1.3.1 did not store the flag, so a path
+            # that is a directory on disk is recognised as one too.
+            if entry.get("empty_folder") or os.path.isdir(entry["local_path"]):
+                restored["empty_folder"] = True
+            self.local_files.append(restored)
         self._refresh_local_files()
         self._warn_duplicate_targets()
-        missing = sum(1 for entry in self.local_files if not os.path.isfile(entry["local_path"]))
+        missing = sum(
+            1 for entry in self.local_files
+            if not entry.get("empty_folder") and not os.path.isfile(entry["local_path"])
+        )
         note = f"; {missing} file(s) missing on disk" if missing else ""
         self.append_status(f"Draft '{name}' applied ({len(self.local_files)} file(s){note}).")
 
@@ -3608,10 +3618,27 @@ class IAInteractGUI(tk.Tk):
                                            local_path=step["local"])
                 else:  # metadata
                     reporter.start_file(index, "metadata", 0)
-                    ok, detail = ia_metadata.patch_item_metadata(
-                        identifier, step["operations"], access_key, secret_key, proxies=self._proxies(),
-                    )
-                    detail = ("Metadata: " + detail) if ok else detail
+                    # collection changes go as their OWN request: archive.org
+                    # may refuse them, and a patch is all-or-nothing
+                    collection_ops, other_ops = ia_metadata.split_collection_operations(step["operations"])
+                    ok, parts = True, []
+                    for label, ops in (("Metadata", other_ops), ("Collections", collection_ops)):
+                        if not ops:
+                            continue
+                        part_ok, part_detail = ia_metadata.patch_item_metadata(
+                            identifier, ops, access_key, secret_key, proxies=self._proxies(),
+                        )
+                        ok = ok and part_ok
+                        if part_ok:
+                            parts.append(f"{label}: {part_detail}")
+                            self.after(0, lambda done=ops: self._metadata_ops_applied(identifier, done))
+                        else:
+                            hint = ""
+                            if "collection" in part_detail.lower():
+                                hint = (" - archive.org only lets you ADD collections your account has "
+                                        "rights to; removing one needs an archive.org admin")
+                            parts.append(f"{label} NOT saved: {part_detail}{hint}")
+                    detail = "; ".join(parts)
                 self.append_status(detail)
                 reporter.finish_file()
                 if ok:
@@ -3627,6 +3654,25 @@ class IAInteractGUI(tk.Tk):
         self.cancel_event.clear()
         self._set_transfer_running(True)
         threading.Thread(target=worker, daemon=True).start()
+
+    def _metadata_ops_applied(self, identifier, done_ops):
+        """Drop metadata operations archive.org accepted from the staged edit,
+        so a partly refused edit (e.g. the collection part) keeps only what
+        still has to be retried or undone."""
+        plan = self.edit_plan
+        if plan is None or plan.identifier != identifier or not plan.metadata:
+            return
+        done_paths = {op.get("path") for op in done_ops}
+        remaining = [op for op in plan.metadata["operations"] if op.get("path") not in done_paths]
+        if remaining:
+            keys = [op["path"][1:] for op in remaining]
+            plan.metadata["operations"] = remaining
+            plan.metadata["summary"] = f"{len(keys)} field change(s) not saved yet: " + ", ".join(keys)
+            # the staged form no longer matches the item: reload it on reopen
+            plan.metadata["original"] = None
+            plan.metadata["edited"] = None
+        else:
+            plan.metadata = None
 
     def _apply_finished(self, identifier, outcomes):
         self._edit_apply_running = False
@@ -5030,11 +5076,15 @@ class CreateRepositoryDialog(_SafeToplevel):
         ).grid(row=4, column=1, sticky="w", pady=(0, 6))
 
         ttk.Label(required, text="Collection *", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=(0, 6))
+        collection_row = ttk.Frame(required, style="Card.TFrame")
+        collection_row.grid(row=5, column=1, sticky="ew", pady=(0, 6))
+        collection_row.columnconfigure(0, weight=1)
         self.collection_combo = ttk.Combobox(
-            required, textvariable=self.collection_var,
+            collection_row, textvariable=self.collection_var,
             values=[label for label, _ident, _mt in IA_COLLECTIONS],
         )
-        self.collection_combo.grid(row=5, column=1, sticky="ew", pady=(0, 6))
+        self.collection_combo.grid(row=0, column=0, sticky="ew")
+        ttk.Button(collection_row, text="Find...", command=self._find_collection).grid(row=0, column=1, padx=(8, 0))
 
         optional = ttk.LabelFrame(root, text="Optional", padding=10, style="Card.TLabelframe")
         optional.pack(fill="x", pady=(8, 0))
@@ -5126,6 +5176,23 @@ class CreateRepositoryDialog(_SafeToplevel):
             self._custom_rows_frame.row_frames = rows[:-1]
 
     # ---------- identifier helpers ----------
+
+    def _find_collection(self):
+        """Look a collection up on archive.org and put its identifier in the
+        Collection field."""
+        picked = CollectionPickerDialog(self.parent_gui, owner=self).show()
+        try:
+            self.grab_set()   # the picker took the grab: give it back
+            self.lift()
+        except tk.TclError:
+            pass
+        if picked:
+            label = picked
+            for known_label, ident, _mt in IA_COLLECTIONS:
+                if ident == picked:
+                    label = known_label  # keeps the mediatype mapping of the built-in list
+                    break
+            self.collection_var.set(label)
 
     def _effective_identifier(self):
         return self.identifier_var.get().strip() or slugify_identifier(self.title_var.get())
@@ -5489,6 +5556,155 @@ class FolderPickerDialog(_SafeToplevel):
         return self.result
 
 
+class CollectionPickerDialog(_SafeToplevel):
+    """Look up an archive.org collection by name or identifier.
+
+    Opens with the community collections every account can upload to; Search
+    queries archive.org (largest collections first). Returns the chosen
+    collection IDENTIFIER, or None. Whether the account may put an item in a
+    collection is archive.org's decision when the change is written.
+    """
+
+    def __init__(self, parent, owner=None):
+        super().__init__(parent)
+        self.parent_gui = parent
+        self.owner = owner
+        self.result = None
+        self._results = []
+        self._searching = False
+        _setup_modal(self, parent, "Find Collection", 620, 420)
+        if owner is not None:
+            try:
+                self.transient(owner)   # stay above the dialog that opened it
+            except tk.TclError:
+                pass
+        root = ttk.Frame(self, padding=12, style="TFrame")
+        root.pack(fill="both", expand=True)
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(2, weight=1)
+
+        search_row = ttk.Frame(root, style="TFrame")
+        search_row.grid(row=0, column=0, sticky="ew")
+        search_row.columnconfigure(0, weight=1)
+        self.query_var = tk.StringVar()
+        entry = ttk.Entry(search_row, textvariable=self.query_var)
+        entry.grid(row=0, column=0, sticky="ew")
+        entry.bind("<Return>", lambda event: self._search())
+        entry.focus_set()
+        self.search_button = ttk.Button(search_row, text="Search", style="Accent.TButton", command=self._search)
+        self.search_button.grid(row=0, column=1, padx=(8, 0))
+        ttk.Button(search_row, text="Community", command=self._show_defaults).grid(row=0, column=2, padx=(6, 0))
+
+        self.info_label = ttk.Label(root, text="", style="MutedCard.TLabel")
+        self.info_label.grid(row=1, column=0, sticky="w", pady=(6, 4))
+
+        frame, self.listbox = _themed_listbox(parent, root, height=12)
+        frame.grid(row=2, column=0, sticky="nsew")
+        self.listbox.bind("<Double-Button-1>", lambda event: self._use_selected())
+        self.listbox.bind("<Return>", lambda event: self._use_selected())
+
+        ttk.Label(
+            root,
+            text="archive.org decides whether your account may add to a collection: the community "
+                 "collections accept everyone, most others only their owners.",
+            style="MutedCard.TLabel", wraplength=int(580 * getattr(parent, "_ui_scale", 1.0)), justify="left",
+        ).grid(row=3, column=0, sticky="w", pady=(6, 0))
+
+        buttons = ttk.Frame(root, style="TFrame")
+        buttons.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="Use Typed Identifier", command=self._use_typed).pack(side="right", padx=(0, 8))
+        ttk.Button(buttons, text="Use Selected", style="Accent.TButton",
+                   command=self._use_selected).pack(side="right", padx=(0, 8))
+        ttk.Button(buttons, text="Open in Browser", command=self._open_selected).pack(side="left")
+        self.bind("<Escape>", lambda event: self.destroy())
+        self._show_defaults()
+
+    def _set_results(self, results, info):
+        self._results = list(results)
+        self.listbox.delete(0, "end")
+        for item in self._results:
+            count = f"   ({item['item_count']:,} items)" if item.get("item_count") else ""
+            title = f"  -  {item['title']}" if item.get("title") else ""
+            self.listbox.insert("end", f"{item['identifier']}{title}{count}")
+        if self._results:
+            self.listbox.selection_set(0)
+        self.info_label.configure(text=info)
+
+    def _show_defaults(self):
+        seen, results = set(), []
+        for label, ident, _mt in IA_COLLECTIONS:
+            if ident not in seen:
+                seen.add(ident)
+                results.append({"identifier": ident, "title": label, "item_count": 0})
+        self._set_results(results, "Community collections (open to every account). Search for others above.")
+
+    def _search(self):
+        if self._searching:
+            return
+        query = self.query_var.get().strip()
+        if not query:
+            self.info_label.configure(text="Type part of a collection's name or identifier, then Search.")
+            return
+        self._searching = True
+        self.search_button.configure(state="disabled")
+        self.info_label.configure(text=f"Searching archive.org collections for '{query}'...")
+        proxies = self.parent_gui._proxies()
+
+        def worker():
+            results, error = ia_metadata.search_collections(query, proxies=proxies)
+            try:
+                self.after(0, lambda: self._search_done(query, results, error))
+            except (RuntimeError, tk.TclError):
+                pass  # dialog closed while searching
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _search_done(self, query, results, error):
+        self._searching = False
+        if not self.winfo_exists():
+            return
+        self.search_button.configure(state="normal")
+        if error:
+            self.info_label.configure(text=error)
+            return
+        if not results:
+            self._set_results([], f"No collections match '{query}'.")
+            return
+        self._set_results(results, f"{len(results)} collection(s) for '{query}', largest first.")
+
+    def _selected(self):
+        selection = self.listbox.curselection()
+        if selection and 0 <= selection[0] < len(self._results):
+            return self._results[selection[0]]["identifier"]
+        return None
+
+    def _use_selected(self):
+        identifier = self._selected()
+        if identifier:
+            self.result = identifier
+            self.destroy()
+
+    def _use_typed(self):
+        typed = IAInteractGUI.extract_repo_identifier(self.query_var.get().strip()) or self.query_var.get().strip()
+        if not identifier_valid(typed):
+            self.info_label.configure(
+                text="Type a collection identifier (letters, digits, . _ -) or an archive.org/details/ link."
+            )
+            return
+        self.result = typed
+        self.destroy()
+
+    def _open_selected(self):
+        identifier = self._selected()
+        if identifier:
+            webbrowser.open(f"https://archive.org/details/{identifier}")
+
+    def show(self):
+        _show_modal(self, self.parent_gui)
+        return self.result
+
+
 class EditRepositoryDialog(_SafeToplevel):
     """Edit an existing item's metadata - staged into Edit mode's plan.
 
@@ -5515,6 +5731,7 @@ class EditRepositoryDialog(_SafeToplevel):
         self._initial_display = {}
         self._custom_rows = []
         self._initial_custom = {}
+        self._added_collections = []
         self._identifier = identifier
         _setup_modal(self, parent, f"Edit Metadata - {identifier}", 640, 600)
 
@@ -5583,12 +5800,25 @@ class EditRepositoryDialog(_SafeToplevel):
         self.description_edit.grid(row=row, column=1, sticky="ew", pady=(0, 4))
         row += 1
         entry_row("Subject tags", self.subjects_var, "comma-separated")
-        self.collection_combo = ttk.Combobox(
-            fields, textvariable=self.collection_var,
-            values=[label for label, _ident, _mt in IA_COLLECTIONS],
+        # Collections are ADD-ONLY for a normal account (live-verified
+        # 2026-12-10: dropping one answers 400 "Not authorized to remove
+        # collection(s)"), so the current ones are shown read-only and new
+        # ones are picked through the collection lookup.
+        collection_row = ttk.Frame(fields, style="Card.TFrame")
+        collection_row.columnconfigure(0, weight=1)
+        self.collection_label = ttk.Label(
+            collection_row, textvariable=self.collection_var, style="Card.TLabel",
+            wraplength=int(360 * getattr(self.parent_gui, "_ui_scale", 1.0)), justify="left",
         )
-        entry_row("Collection(s)", None, "comma-separated identifiers; archive.org adds some itself (e.g. community)",
-                  widget=self.collection_combo)
+        self.collection_label.grid(row=0, column=0, sticky="w")
+        ttk.Button(collection_row, text="Add Collection...", command=self._add_collection).grid(row=0, column=1, padx=(8, 0))
+        self.collection_undo_button = ttk.Button(
+            collection_row, text="Undo Added", command=self._clear_added_collections, state="disabled",
+        )
+        self.collection_undo_button.grid(row=0, column=2, padx=(6, 0))
+        entry_row("Collection(s)", None,
+                  "archive.org lets you add collections your account has rights to; it does not let you remove one",
+                  widget=collection_row)
         entry_row("Creator", self.creator_var, "several creators: separate with ;")
         entry_row("Date", self.date_var)
         self.language_combo = ttk.Combobox(
@@ -5655,6 +5885,38 @@ class EditRepositoryDialog(_SafeToplevel):
             self.info_label.configure(text=text)
         except tk.TclError:
             pass
+
+    # ---------- collections (add-only) ----------
+
+    def _refresh_collection_label(self):
+        current = self._as_list((self._original or {}).get("collection"))
+        parts = list(current) + [f"+ {c} (to add)" for c in self._added_collections]
+        self.collection_var.set(",  ".join(parts) if parts else "(none)")
+        self.collection_undo_button.configure(state="normal" if self._added_collections else "disabled")
+
+    def _add_collection(self):
+        if self._original is None:
+            return
+        picked = CollectionPickerDialog(self.parent_gui, owner=self).show()
+        try:
+            self.grab_set()   # the picker took the grab: give it back to this dialog
+            self.lift()
+        except tk.TclError:
+            pass
+        if not picked:
+            return
+        current = self._as_list(self._original.get("collection"))
+        if picked in current:
+            self._set_info(f"'{picked}' is already one of this item's collections.")
+            return
+        if picked not in self._added_collections:
+            self._added_collections.append(picked)
+        self._refresh_collection_label()
+        self._set_info(f"'{picked}' will be added when you Stage Changes and Apply.")
+
+    def _clear_added_collections(self):
+        self._added_collections = []
+        self._refresh_collection_label()
 
     # ---------- value <-> text ----------
 
@@ -5762,7 +6024,11 @@ class EditRepositoryDialog(_SafeToplevel):
         self.description_edit.delete("1.0", "end")
         self.description_edit.insert("1.0", display["description"])
         self.subjects_var.set(display["subject"])
-        self.collection_var.set(display["collection"])
+        original_collections = self._as_list(original.get("collection"))
+        self._added_collections = [
+            c for c in self._as_list(shown.get("collection")) if c not in original_collections
+        ]
+        self._refresh_collection_label()
         self.creator_var.set(display["creator"])
         self.date_var.set(display["date"])
         self.language_var.set(display["language"])
@@ -5787,7 +6053,16 @@ class EditRepositoryDialog(_SafeToplevel):
         original = self._original or {}
         edited = {k: v for k, v in original.items() if k in ia_metadata.UNPATCHABLE_KEYS}
         current = self._widget_values()
+        # collections are add-only: the original ones always stay, in order
+        original_collections = self._as_list(original.get("collection"))
+        added = [c for c in self._added_collections if c not in original_collections]
+        if added:
+            edited["collection"] = original_collections + added
+        elif "collection" in original:
+            edited["collection"] = original["collection"]
         for key in self._STANDARD_KEYS:
+            if key == "collection":
+                continue
             text = current[key]
             if text == self._initial_display.get(key, ""):
                 if key in original:
@@ -5832,13 +6107,6 @@ class EditRepositoryDialog(_SafeToplevel):
             if key not in keys:
                 keys.append(key)
         summary = f"{len(keys)} field change(s): " + ", ".join(keys[:6]) + ("..." if len(keys) > 6 else "")
-        if any(op["path"] == "/collection" for op in operations):
-            if not messagebox.askyesno(
-                "Collection change",
-                "Changing the collection moves the item to another collection on archive.org. Stage it?",
-                parent=self,
-            ):
-                return
         if plan is not None:
             plan.set_metadata(operations, summary, original=self._original, edited=edited)
             self.parent_gui._refresh_edit_panel()
