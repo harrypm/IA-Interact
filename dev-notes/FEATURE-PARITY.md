@@ -11,11 +11,14 @@ front-end-specific conveniences are listed per side.
 | Upload via drag & drop | ❌ | ✅ | GUI-only interaction |
 | Download file / folder / all | ✅ | ✅ | directory-style listing both sides |
 | List/view repository files | ✅ flat | ✅ tree+flat | GUI adds collapsible folder view |
-| Delete file(s) from item | ✅ | ✅ | GUI: right-click → Delete Selected |
-| Move file within item | ✅ | ✅ | GUI: right-click → Move Selected |
-| Create repository (item + metadata) | ✅ | ✅ | GUI: full form (ia-gui style) |
+| Delete file(s) from item | ✅ | ✅ | GUI: Edit mode (staged, cascade-deletes derivatives, history/ backups) |
+| Move / rename file within item | ✅ move | ✅ | GUI: Edit mode (folders too; S3 copy + cascade delete like `ia move`) |
+| Replace a file's content | ⚠️ re-upload | ✅ | GUI: Edit mode "Replace With Local File", or upload prompt Replace/Skip/Cancel |
+| Edit item metadata | ❌ | ✅ | GUI: Edit mode -> Edit Metadata (JSON-Patch diff of changed keys only) |
+| Upload log (per-file, read by skip) | ❌ | ✅ | `~/Documents/IA-Interact/uploads-log.txt`; CLI: backlog candidate |
+| Create repository (item + metadata) | ✅ | ✅ | GUI: full form (ia-gui style); both send mediatype/collection as headers on the first upload |
 | Retry failed transfers | ✅ fixed 5× (urllib3) | ✅ selector 0=∞ | 0 = unlimited on both... CLI exposes no setting yet (backlog candidate) |
-| Skip already-uploaded files | ❌ | ✅ Skip existing | GUI: name+path+size+md5; CLI: backlog candidate |
+| Skip already-uploaded files | ❌ | ✅ Skip existing | GUI: upload log (still-processing files) + listing path+size+md5; CLI: backlog candidate |
 | Derive (x-archive-queue-derive) toggle | ⚠️ rules file only | ✅ per-upload + create | CLI create writes `CAT.ALL` rules file; CLI uploads have no toggle (backlog) |
 | Test item mode | ✅ (test_item prompt) | ✅ (test collection) | items auto-delete after 30 days |
 

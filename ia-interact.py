@@ -505,6 +505,23 @@ def create_rules_file(folder_path):
     else:
         print("\nThe '_rules.conf' file already exists. Skipping creation.")
 
+# Collection -> mediatype for the create flow. Without an explicit mediatype
+# archive.org stores the item as 'data' (verified against live items 2026-11:
+# items created via S3/CLI in media collections mostly carry 'data'), which
+# leaves video/audio items without a player on their item page.
+MEDIATYPE_BY_COLLECTION = {
+    "community": "data",
+    "opensource": "texts",
+    "texts": "texts",
+    "movies": "movies",
+    "audio": "audio",
+    "image": "image",
+    "etree": "etree",
+    "folksoundomy": "audio",
+    "classicpcgames": "software",
+    "software": "software",
+}
+
 def prompt_metadata():
     """
     Prompts the user for metadata required when creating a new repository.
@@ -527,10 +544,21 @@ def prompt_metadata():
     print("6. image - Images or photography")
     print("7. etree - Live music archive for etree community recordings")
     print("8. folksoundomy - Independent and user-contributed audio content")
-    print("9. games - Video games and gaming-related resources")
+    print("9. classicpcgames - Classic PC games (live-verified: 'games' is NOT a real collection)")
     print("10. software - Software applications and tools")
     collection_input = input("Enter the name of the collection from the list above: ").strip()
     metadata["collection"] = collection_input
+    # mediatype MUST be sent explicitly: archive.org defaults every item to
+    # 'data' otherwise (live-verified 2026-11), leaving video/audio items
+    # without a player. Default from the collection, overridable.
+    default_mediatype = MEDIATYPE_BY_COLLECTION.get(collection_input, "data")
+    mediatype_input = input(
+        f"Mediatype [default for this collection: {default_mediatype}] "
+        "(data/texts/movies/audio/software/image/etree): "
+    ).strip().lower()
+    metadata["mediatype"] = mediatype_input if mediatype_input in (
+        "data", "texts", "movies", "audio", "software", "image", "etree"
+    ) else default_mediatype
     metadata["subject"] = input("Subject tags (comma-separated, e.g., music, history): ").strip()
     print("\nNote: If you select 'yes' for test item, the repository will be automatically deleted after 30 days.")
     metadata["test_item"] = input("Is this a test item? (yes/no): ").strip().lower()
@@ -565,15 +593,26 @@ def initialize_repository(folder_path, identifier, metadata, mode):
         print("\nNo files uploaded. Test mode complete.")
         return
 
+    # mediatype/collection can only be set when the item is created: they
+    # travel as x-archive-meta-* headers on the FIRST upload (archive.org
+    # rejects a later mediatype patch with "Not authorized to update
+    # mediatype", which would also fail every other field of the patch).
+    import ia_s3
+    creation_headers, patch_metadata = ia_s3.split_creation_metadata(metadata)
+    first_upload = True
     for root, _, files in os.walk(folder_path):
         for file_name in files:
             file_path = os.path.join(root, file_name)
-            relative_path = os.path.relpath(file_path, folder_path)
-            upload_url = f"https://s3.us.archive.org/{identifier}/{relative_path}"
+            # repository paths always use '/' (os.path.relpath gives '\' on Windows)
+            relative_path = os.path.relpath(file_path, folder_path).replace(os.sep, "/")
+            upload_url = ia_s3.object_url(identifier, relative_path)
             headers = {
                 "x-amz-auto-make-bucket": "1",
                 "Authorization": f"AWS {access_key}:{secret_key}"
             }
+            if first_upload:
+                headers.update(creation_headers)
+                first_upload = False
             try:
                 print("\nUploading file:", relative_path)
                 file_size = os.path.getsize(file_path)
@@ -592,11 +631,14 @@ def initialize_repository(folder_path, identifier, metadata, mode):
     # /metadata/<id>/metadata hit the website HTML page and wrote nothing).
     try:
         import ia_metadata
-        print("\nAdding metadata to the repository...")
-        ok, detail = ia_metadata.write_item_metadata(
-            identifier, metadata, access_key, secret_key
-        )
-        print(detail if ok else detail)
+        if patch_metadata:
+            print("\nAdding remaining metadata to the repository...")
+            ok, detail = ia_metadata.write_item_metadata(
+                identifier, patch_metadata, access_key, secret_key
+            )
+            print(detail)
+        else:
+            print("\nMetadata was set with the first upload.")
     except Exception as e:
         print("Error during metadata addition:", e)
 

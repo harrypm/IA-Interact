@@ -68,6 +68,15 @@ try:
 except Exception:
     ia_update = None
 
+try:
+    import ia_upload_log
+except Exception:
+    ia_upload_log = None
+
+import ia_s3
+import ia_edit_plan
+from ia_edit_plan import EditError
+
 
 _dpi_awareness_done = False
 
@@ -159,16 +168,20 @@ def enumerate_folder_files(folder_path):
 
 SCRAPE_URL = "https://archive.org/services/search/v1/scrape"
 
-# (label, collection identifier) for the Create Repository page. Collection
-# implies the mediatype on archive.org, so no separate mediatype is sent.
+# (label, collection identifier, mediatype) for the Create Repository page.
+# The mediatype MUST be sent explicitly: archive.org defaults every item to
+# 'data' when none is given (live-verified 2026-11: opensource_media items
+# created via S3/CLI are ~90% mediatype='data'), so without this a video or
+# audio upload gets no player on the item page. Mapping matches the choices
+# archive.org's own web uploader offers.
 IA_COLLECTIONS = [
-    ("Community data", "opensource_media"),
-    ("Community texts", "opensource"),
-    ("Community audio", "opensource_audio"),
-    ("Community video", "opensource_movies"),
-    ("Community software", "open_source_software"),
-    ("Community images", "opensource_image"),
-    ("Test collection (item is deleted after 30 days)", "test_collection"),
+    ("Community data", "opensource_media", "data"),
+    ("Community texts", "opensource", "texts"),
+    ("Community audio", "opensource_audio", "audio"),
+    ("Community video", "opensource_movies", "movies"),
+    ("Community software", "open_source_software", "software"),
+    ("Community images", "opensource_image", "image"),
+    ("Test collection (item is deleted after 30 days)", "test_collection", "data"),
 ]
 
 # (label, licenseurl)
@@ -184,10 +197,43 @@ IA_LICENSES = [
     ("Public Domain Mark 1.0", "https://creativecommons.org/publicdomain/mark/1.0/"),
 ]
 
+# (label, MARC21 language code) for the language field. archive.org accepts
+# any value but PREFERS MARC21 codes (their docs), and real items store codes
+# ('eng', 'jpn', 'fre'...). The label is shown in the dropdown, the code is
+# what gets written to the item.
 IA_LANGUAGES = [
-    "", "German", "English", "French", "Spanish", "Italian",
-    "Dutch", "Portuguese", "Russian", "Japanese", "Chinese",
+    ("", ""),
+    ("German", "ger"),
+    ("English", "eng"),
+    ("French", "fre"),
+    ("Spanish", "spa"),
+    ("Italian", "ita"),
+    ("Dutch", "dut"),
+    ("Portuguese", "por"),
+    ("Russian", "rus"),
+    ("Japanese", "jpn"),
+    ("Chinese", "chi"),
 ]
+
+# Accepts codes and English names (older items carry either form); unknown
+# values pass through unchanged so custom entries survive round-trips.
+_LANGUAGE_CODE_BY_LABEL = {label: code for label, code in IA_LANGUAGES if code}
+
+
+def language_to_code(value):
+    """Normalize a language field to a MARC21-style code where known.
+
+    'German' -> 'ger', 'ger' -> 'ger', 'deu' -> 'ger' (MARC alternative),
+    anything else comes back stripped/unchanged.
+    """
+    value = (value or "").strip()
+    if not value:
+        return ""
+    code = _LANGUAGE_CODE_BY_LABEL.get(value)
+    if code:
+        return code
+    aliases = {"deu": "ger", "fra": "fre", "zho": "chi"}
+    return aliases.get(value.lower(), value)
 
 # archive.org identifier rules: 5-100 chars, alphanumeric plus ._-,
 # must start with an alphanumeric character.
@@ -236,7 +282,11 @@ def fetch_item_file_info(identifier, timeout=(6, 30), proxies=None):
             size = int(file_info.get("size") or 0)
         except (TypeError, ValueError):
             size = 0
-        info[name] = {"size": size, "md5": file_info.get("md5") or ""}
+        info[name] = {
+            "size": size,
+            "md5": file_info.get("md5") or "",
+            "source": file_info.get("source") or "",
+        }
     return info
 
 def file_md5(path, chunk_size=1024 * 1024):
@@ -493,16 +543,22 @@ def fetch_account_repositories(names, include_favorites=True, proxies=None):
 
 
 class ProgressFileWrapper:
-    """Wraps an open binary file so requests streams the upload while we count bytes."""
+    """Wraps an open binary file so requests streams the upload while we count
+    bytes - and, with ``hasher``, MD5 the exact bytes sent (no second read of
+    the file; compared against archive.org's ETag after the PUT)."""
 
-    def __init__(self, file_obj, on_read):
+    def __init__(self, file_obj, on_read=None, hasher=None):
         self._file = file_obj
         self._on_read = on_read
+        self._hasher = hasher
 
     def read(self, amt=-1):
         data = self._file.read(amt)
         if data:
-            self._on_read(len(data))
+            if self._hasher is not None:
+                self._hasher.update(data)
+            if self._on_read is not None:
+                self._on_read(len(data))
         return data
 
     def __getattr__(self, name):
@@ -583,6 +639,17 @@ class IAInteractGUI(tk.Tk):
     COLOR_ACCENT_MUTED = "#2d3f5b"
     COLOR_SELECTION_BG = "#2f6eb6"
     COLOR_SELECTION_FG = "#ffffff"
+    # Repository Files: pending Edit-mode states / processing overlay.
+    EDIT_COLORS = {
+        "delete": "#ef7a7a",
+        "new": "#7fd88f",
+        "move": "#e8c06a",
+        "replace": "#e8c06a",
+        "processing": "#8fa3c0",
+        "system": "#8a96a8",
+    }
+    REMOTE_TITLE_BROWSE = "Repository Files (select for download)"
+    REMOTE_TITLE_EDIT = "Repository Files - EDIT MODE (changes are staged until you Apply)"
     def __init__(self):
         _enable_windows_dpi_awareness()
         super().__init__()
@@ -631,6 +698,31 @@ class IAInteractGUI(tk.Tk):
         self._remote_expanded = set()   # remote tree: folder paths expanded
         self.local_tree_rows = []
         self.local_visible_rows = []
+
+        # Repository listing details ({path: {size, md5, source}}) and the
+        # paths the remote viewer shows (listing + recent changes still being
+        # processed by archive.org, or the Edit-mode projection).
+        self.remote_file_info = {}
+        self.remote_view_paths = []
+        # Recent changes archive.org has accepted but not yet processed:
+        # {identifier: {"added": {path: md5 or ""}, "removed": set(paths)}}.
+        # Its public file list lags minutes to days behind (issue #18).
+        self._recent_changes = {}
+        self._recent_lock = threading.Lock()
+        self._task_summary_text = ""
+        self.remote_tasks_label = None
+        self._edit_change_keys = []
+
+        # Staged Edit mode: nothing is sent until "Apply" (ia_edit_plan).
+        self.edit_mode_var = tk.BooleanVar(value=False)
+        self.edit_plan = None
+        self._edit_apply_running = False
+        self.edit_panel = None
+        self.edit_changes_listbox = None
+        self.edit_apply_button = None
+        self.edit_tasks_label = None
+        self.remote_frame = None
+        self.upload_preview_label = None
 
         self.login_frame = None
         self.main_frame = None
@@ -681,6 +773,20 @@ class IAInteractGUI(tk.Tk):
         self.remember_window_var = tk.BooleanVar(value=bool(self.settings_store.get("remember_window"))) if self.settings_store else tk.BooleanVar(value=False)
         self.auto_expand_var = tk.BooleanVar(value=bool(self.settings_store.get("auto_expand_folders"))) if self.settings_store else tk.BooleanVar(value=False)
         self.log_txt_var = tk.BooleanVar(value=bool(self.settings_store.get("log_uploads_txt"))) if self.settings_store else tk.BooleanVar(value=True)
+        self.keep_old_var = tk.BooleanVar(
+            value=bool(self.settings_store.get("keep_old_versions")) if self.settings_store else True
+        )
+        # Upload log (issues #8/#18): written per file, read by Skip existing.
+        log_dir_override = ""
+        if self.settings_store is not None:
+            try:
+                log_dir_override = self.settings_store.get("log_directory") or ""
+            except Exception:
+                log_dir_override = ""
+        self.upload_log = (
+            ia_upload_log.UploadLog.in_dir(ia_upload_log.default_log_dir(log_dir_override))
+            if ia_upload_log is not None else None
+        )
 
         self.cancel_event = threading.Event()
 
@@ -1130,6 +1236,9 @@ class IAInteractGUI(tk.Tk):
             account_bar, text="Create Repository", command=self._open_create_repository_dialog
         ).pack(side="right", padx=(0, 8))
         ttk.Button(
+            account_bar, text="Edit Repository", command=self._enter_edit_mode
+        ).pack(side="right", padx=(0, 8))
+        ttk.Button(
             account_bar, text="Browse Repositories", command=self._open_repositories_page
         ).pack(side="right", padx=(0, 8))
         if self.account_store is not None:
@@ -1137,29 +1246,45 @@ class IAInteractGUI(tk.Tk):
                 account_bar, text="Accounts", command=self._open_main_account_manager
             ).pack(side="right")
 
-        # Command strip: repository input + target directory + both actions on
-        # one wide row, so the vertical budget goes to the file lists below.
+        # Command strip. Row 0: the repository, then the transfer options,
+        # then the two actions LAST on the far right - options are set first,
+        # the action is the final step (issue #17). Row 1: where uploads land,
+        # full width with a live path preview (issue #16).
         command_bar = ttk.LabelFrame(self.main_frame, text="Repository & Actions", padding=8, style="Card.TLabelframe")
         command_bar.pack(fill="x")
+        command_bar.columnconfigure(1, weight=1)
         ttk.Label(command_bar, text="Repository", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 6))
         ttk.Entry(command_bar, textvariable=self.repo_var).grid(row=0, column=1, sticky="ew", padx=(0, 6))
         ttk.Button(command_bar, text="Load Files", command=self.load_repository_files, style="Accent.TButton").grid(row=0, column=2, padx=(0, 14))
-        ttk.Label(command_bar, text="Target dir", style="Card.TLabel").grid(row=0, column=3, sticky="w", padx=(0, 6))
-        ttk.Entry(command_bar, textvariable=self.target_directory_var, width=16).grid(row=0, column=4, sticky="ew", padx=(0, 6))
+        ttk.Checkbutton(
+            command_bar, text="Derive", variable=self.upload_derive_var,
+            style="Card.TCheckbutton",
+        ).grid(row=0, column=3, padx=(0, 8))
+        ttk.Checkbutton(
+            command_bar, text="Skip existing", variable=self.skip_existing_var,
+            style="Card.TCheckbutton",
+        ).grid(row=0, column=4, padx=(0, 14))
         self.upload_button = ttk.Button(command_bar, text="Upload", command=self.upload_selected_local_files, style="Accent.TButton")
         self.upload_button.grid(row=0, column=5, padx=(0, 6))
         self.download_button = ttk.Button(command_bar, text="Download", command=self.download_selected_repository_files, style="Accent.TButton")
         self.download_button.grid(row=0, column=6)
-        ttk.Checkbutton(
-            command_bar, text="Derive", variable=self.upload_derive_var,
-            style="Card.TCheckbutton",
-        ).grid(row=0, column=7, padx=(10, 0))
-        ttk.Checkbutton(
-            command_bar, text="Skip existing", variable=self.skip_existing_var,
-            style="Card.TCheckbutton",
-        ).grid(row=0, column=8, padx=(8, 0))
-        command_bar.columnconfigure(1, weight=3)
-        command_bar.columnconfigure(4, weight=1)
+
+        ttk.Label(command_bar, text="Upload to", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=(8, 0))
+        target_row = ttk.Frame(command_bar, style="Card.TFrame")
+        target_row.grid(row=1, column=1, columnspan=6, sticky="ew", pady=(8, 0))
+        target_row.columnconfigure(1, weight=1)
+        ttk.Label(target_row, text="folder in the item:", style="MutedCard.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Entry(target_row, textvariable=self.target_directory_var).grid(row=0, column=1, sticky="ew")
+        ttk.Button(
+            target_row, text="Item root", command=lambda: self.target_directory_var.set("")
+        ).grid(row=0, column=2, padx=(6, 0))
+        self.upload_preview_label = ttk.Label(
+            command_bar, text="", style="MutedCard.TLabel", justify="left",
+            wraplength=int(1000 * self._ui_scale),
+        )
+        self.upload_preview_label.grid(row=2, column=1, columnspan=6, sticky="w", pady=(3, 0))
+        for var in (self.repo_var, self.target_directory_var, self.keep_folder_name_var):
+            var.trace_add("write", lambda *_: self._update_upload_preview())
 
         # Queued actions panel: shown only while actions wait for archive.org
         # to come back online (see _submit_ia_action / _refresh_ia_queue_ui).
@@ -1185,7 +1310,8 @@ class IAInteractGUI(tk.Tk):
         list_container.columnconfigure(1, weight=1)
         list_container.rowconfigure(0, weight=1)
 
-        remote_frame = ttk.LabelFrame(list_container, text="Repository Files (select for download)", padding=8, style="Card.TLabelframe")
+        remote_frame = ttk.LabelFrame(list_container, text=self.REMOTE_TITLE_BROWSE, padding=8, style="Card.TLabelframe")
+        self.remote_frame = remote_frame
         remote_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         remote_frame.columnconfigure(0, weight=1)
         remote_frame.rowconfigure(0, weight=1)
@@ -1202,6 +1328,12 @@ class IAInteractGUI(tk.Tk):
         self.remote_listbox.bind("<Double-Button-1>", self._toggle_remote_folder)
         self.remote_listbox.bind("<Button-1>", self._on_viewer_click)
         self.remote_listbox.bind("<Button-3>", self._show_remote_context_menu)
+        if self.tk.call("tk", "windowingsystem") == "aqua":
+            # macOS: secondary click arrives as Button-2 / Control-click
+            self.remote_listbox.bind("<Button-2>", self._show_remote_context_menu)
+            self.remote_listbox.bind("<Control-Button-1>", self._show_remote_context_menu)
+        self.remote_listbox.bind("<Delete>", lambda event: self._edit_delete_selected())
+        self.remote_listbox.bind("<F2>", lambda event: self._edit_rename_selected())
         remote_scroll = ttk.Scrollbar(remote_frame, orient="vertical", command=self.remote_listbox.yview)
         remote_scroll_x = ttk.Scrollbar(remote_frame, orient="horizontal", command=self.remote_listbox.xview)
         self.remote_listbox.configure(yscrollcommand=remote_scroll.set, xscrollcommand=remote_scroll_x.set)
@@ -1219,6 +1351,14 @@ class IAInteractGUI(tk.Tk):
         ).pack(side="left")
         ttk.Button(remote_options, text="Expand all", width=10, command=self._remote_expand_all).pack(side="left", padx=(10, 0))
         ttk.Button(remote_options, text="Collapse all", width=10, command=self._remote_collapse_all).pack(side="left", padx=(6, 0))
+        ttk.Checkbutton(
+            remote_options,
+            text="Edit mode",
+            variable=self.edit_mode_var,
+            command=self._on_edit_mode_toggled,
+            style="Card.TCheckbutton",
+        ).pack(side="left", padx=(16, 0))
+        self._build_edit_panel(remote_frame)
 
         local_frame = ttk.LabelFrame(list_container, text="Local Files (select for upload)", padding=8, style="Card.TLabelframe")
         local_frame.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
@@ -1420,9 +1560,16 @@ class IAInteractGUI(tk.Tk):
             command=self._on_auto_expand_toggled,
         )
         window_menu.add_checkbutton(
-            label="Log uploads to .txt",
+            label="Log uploads to .txt (Skip existing reads it too)",
             variable=self.log_txt_var,
             command=self._on_log_txt_toggled,
+        )
+        window_menu.add_command(label="Open Upload Log", command=self._open_upload_log)
+        window_menu.add_separator()
+        window_menu.add_checkbutton(
+            label="Keep backups of replaced/deleted files (history/)",
+            variable=self.keep_old_var,
+            command=self._on_keep_old_toggled,
         )
         menubar.add_cascade(label="Window", menu=window_menu)
         self.window_menu = window_menu
@@ -1437,6 +1584,23 @@ class IAInteractGUI(tk.Tk):
         self._rebuild_drafts_menu()
 
     def _on_window_close(self):
+        plan = self.edit_plan
+        if plan is not None and plan.has_changes():
+            if not messagebox.askyesno(
+                "Unapplied changes",
+                f"Edit mode has {len(plan.changes())} pending change(s) for '{plan.identifier}' "
+                "that were never applied. Quit and discard them?",
+                parent=self,
+            ):
+                return
+        if self._edit_apply_running:
+            if not messagebox.askyesno(
+                "Apply in progress",
+                "Changes are being sent to archive.org right now. Quit anyway? "
+                "(Steps not yet sent are lost; sent ones still complete on archive.org.)",
+                parent=self,
+            ):
+                return
         self._save_window_geometry()
         self.destroy()
 
@@ -1460,6 +1624,46 @@ class IAInteractGUI(tk.Tk):
 
     def _on_log_txt_toggled(self):
         self._persist_setting("log_uploads_txt", self.log_txt_var.get())
+
+    def _on_keep_old_toggled(self):
+        self._persist_setting("keep_old_versions", self.keep_old_var.get())
+
+    def _keep_old_headers(self, keep_old=None):
+        """x-archive-keep-old-version: archive.org moves a replaced/deleted
+        file to history/files/<name>.~N~ instead of discarding it."""
+        if keep_old is None:
+            keep_old = self.keep_old_var.get()
+        return {"x-archive-keep-old-version": "1"} if keep_old else {}
+
+    @staticmethod
+    def _open_path(path):
+        """Open a file/folder with the OS default handler (cross-platform)."""
+        import subprocess
+        import sys
+        if os.name == "nt":
+            os.startfile(path)  # noqa: S606 - user-requested local open
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+
+    def _open_upload_log(self):
+        if self.upload_log is None:
+            messagebox.showerror("Upload log", "The upload log module is unavailable.", parent=self)
+            return
+        path = self.upload_log.path
+        target = path if os.path.isfile(path) else os.path.dirname(path)
+        if not os.path.exists(target):
+            messagebox.showinfo(
+                "Upload log",
+                "Nothing has been logged yet. The log will be created at: " + path,
+                parent=self,
+            )
+            return
+        try:
+            self._open_path(target)
+        except Exception as exc:
+            messagebox.showerror("Upload log", f"Could not open {target}: {exc}", parent=self)
 
     def _restore_or_center(self):
         """Restore the remembered size/position (clamped to screen) when the
@@ -1486,24 +1690,20 @@ class IAInteractGUI(tk.Tk):
         if self.remember_window_var.get() and self.settings_store is not None:
             self._persist_setting("window_geometry", self.geometry())
 
-    def _write_upload_log(self, lines):
-        """Append a completed transfer's file log to the Documents folder
-        (issue #8: always on by default, only disabled if toggled off).
-        Called from worker threads; ``lines`` are pre-formatted."""
-        if not lines:
+    def _log_transfer(self, run_state, identifier, remote_path, status,
+                      size=None, md5=None, local_path=None):
+        """Append ONE file outcome to the upload log right away (issue #18:
+        a crash or power cut keeps every line written so far). Worker-thread
+        safe. ``run_state`` is a per-run dict so a write error is reported
+        once per run instead of once per file."""
+        if self.upload_log is None or not run_state.get("log"):
             return
-        try:
-            documents_dir = os.path.join(os.path.expanduser("~"), "Documents")
-            log_dir = os.path.join(documents_dir, "IA-Interact")
-            os.makedirs(log_dir, exist_ok=True)
-            log_path = os.path.join(log_dir, "uploads-log.txt")
-            with open(log_path, "a", encoding="utf-8") as handle:
-                handle.write("\n".join(lines) + "\n")
-            self.after(0, lambda: self.append_status(
-                f"Upload log written: {log_path} ({len(lines)} line(s))."
-            ))
-        except OSError as exc:
-            self.after(0, lambda: self.append_status(f"Could not write the upload log: {exc}"))
+        ok, error = self.upload_log.append(
+            identifier, remote_path, status, size=size, md5=md5, local_path=local_path,
+        )
+        if not ok and not run_state.get("log_error_shown"):
+            run_state["log_error_shown"] = True
+            self.append_status(f"Could not write the upload log ({self.upload_log.path}): {error}")
 
     def _rebuild_network_menu(self):
         """Refresh the Network menu's quick profile entries (radiobuttons)."""
@@ -2155,54 +2355,158 @@ class IAInteractGUI(tk.Tk):
     def _open_create_repository_dialog(self):
         CreateRepositoryDialog(self)
 
-    def _start_upload(self, identifier, files_to_upload, target_directory, queue_derive=False, skip_existing=True, log_uploads=False):
+    def _start_upload(self, identifier, files_to_upload, target_directory, queue_derive=False,
+                      skip_existing=True, log_uploads=False, confirm_overwrite=True):
+        """Upload ``files_to_upload`` [(local, path relative to target)].
+
+        Skip existing (issue #18) skips a file when either
+          - the upload log records it as uploaded to this item + path and the
+            local file is unchanged since (archive.org lists a new file only
+            after its task finishes - often minutes, sometimes days), or
+          - archive.org already lists an identical file (path + size + MD5).
+        Files that would REPLACE a different file already on the item are
+        listed first and the user picks Replace / Skip / Cancel (issue #16).
+        Every outcome is written to the log the moment it happens.
+        """
         self.append_status(
             f"Starting upload of {len(files_to_upload)} file(s) to '{identifier}' "
             f"directory '{target_directory or '(root)'}'."
         )
-        extra_headers = None if queue_derive else {"x-archive-queue-derive": "0"}
+        run_state = {"log": bool(log_uploads)}
+        if log_uploads and self.upload_log is not None:
+            self.append_status(f"Upload log: {self.upload_log.path} (written after every file).")
 
         def worker():
-            remote_info = {}
-            if skip_existing:
-                remote_info = fetch_item_file_info(identifier, proxies=self._proxies()) or {}
-            skipped_count = 0
-            log_lines = []
             reporter = _ProgressReporter(self, len(files_to_upload), "upload")
+            reporter.idle("Checking what is already on the item...")
+            try:
+                remote_info = fetch_item_file_info(identifier, proxies=self._proxies()) or {}
+            except Exception:
+                remote_info = {}  # unknown: nothing is skipped or flagged
+            ledger = {}
+            if skip_existing and self.upload_log is not None:
+                ledger = self.upload_log.load_index()
+
+            plan = []
+            skipped_identical = 0
+            skipped_logged = 0
+            overwrites = []
+            for file_path, remote_rel in files_to_upload:
+                if self.cancel_event.is_set():
+                    break
+                full_remote_path = f"{target_directory}/{remote_rel}" if target_directory else remote_rel
+                if skip_existing:
+                    entry = ledger.get((identifier, ia_upload_log.normalize_remote_path(full_remote_path)))
+                    if entry is not None:
+                        matched, _reason = ia_upload_log.logged_upload_matches(entry, file_path)
+                        if matched:
+                            skipped_logged += 1
+                            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(entry["timestamp"])) if entry.get("timestamp") else "earlier"
+                            self.append_status(
+                                f"Skipped (upload log: uploaded {when}; archive.org may still be "
+                                f"processing it): {full_remote_path}"
+                            )
+                            continue
+                    if is_duplicate_upload(file_path, remote_info.get(full_remote_path)):
+                        skipped_identical += 1
+                        self.append_status(f"Skipped (already on item, identical): {full_remote_path}")
+                        continue
+                if full_remote_path in remote_info:
+                    overwrites.append(full_remote_path)
+                plan.append((file_path, remote_rel, full_remote_path))
+
+            skipped_replace = 0
+            if overwrites and confirm_overwrite and not self.cancel_event.is_set():
+                choice = self._ask_overwrite_from_worker(identifier, overwrites)
+                if choice == "cancel":
+                    self.append_status(
+                        f"Upload cancelled before sending anything ({len(overwrites)} file(s) would "
+                        "have replaced files already on the item)."
+                    )
+                    self._set_transfer_running(False)
+                    reporter.idle("Idle")
+                    return
+                if choice == "skip":
+                    overwrite_set = set(overwrites)
+                    plan = [item for item in plan if item[2] not in overwrite_set]
+                    skipped_replace = len(overwrites)
+                    self.append_status(f"Not replacing {skipped_replace} existing file(s) (you chose Skip).")
+                else:
+                    self.append_status(f"Replacing {len(overwrites)} existing file(s) on '{identifier}'.")
+
+            # headers resolved AFTER the prompt: it can change keep-backups
+            extra_headers = {} if queue_derive else {"x-archive-queue-derive": "0"}
+            extra_headers.update(self._keep_old_headers())
+
+            reporter = _ProgressReporter(self, len(plan), "upload")
             success_count = 0
-            for index, (file_path, remote_rel) in enumerate(files_to_upload, start=1):
+            for index, (file_path, remote_rel, full_remote_path) in enumerate(plan, start=1):
                 if self.cancel_event.is_set():
                     self.append_status("Upload cancelled by user.")
                     break
-                full_remote_path = f"{target_directory}/{remote_rel}" if target_directory else remote_rel
-                if skip_existing and is_duplicate_upload(file_path, remote_info.get(full_remote_path)):
-                    skipped_count += 1
-                    log_lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {identifier} | {full_remote_path} | skipped (identical)")
-                    self.append_status(f"Skipped (already on item, identical): {full_remote_path}")
-                    continue
+                result = {}
                 ok, detail = self.upload_single_file(
                     identifier, file_path, remote_rel, target_directory, reporter, index,
-                    extra_headers=extra_headers,
+                    extra_headers=extra_headers, result=result,
                 )
                 self.append_status(detail)
                 reporter.finish_file()
                 if ok:
                     success_count += 1
-                log_lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {identifier} | {full_remote_path} | {'uploaded' if ok else 'FAILED'}")
+                    self._note_recent_change(identifier, added={full_remote_path: result.get("md5", "")})
+                    self._log_transfer(
+                        run_state, identifier, full_remote_path, ia_upload_log.STATUS_UPLOADED,
+                        size=result.get("size"), md5=result.get("md5"), local_path=file_path,
+                    )
+                else:
+                    status = (ia_upload_log.STATUS_CANCELLED if self.cancel_event.is_set()
+                              else ia_upload_log.STATUS_FAILED)
+                    self._log_transfer(run_state, identifier, full_remote_path, status, local_path=file_path)
             cancelled = self.cancel_event.is_set()
             self._set_transfer_running(False)
             if not cancelled:
+                skipped_total = skipped_identical + skipped_logged
                 summary = f"Upload complete: {success_count}/{len(files_to_upload)} uploaded"
-                if skipped_count:
-                    summary += f", {skipped_count} skipped (already on item)"
+                if skipped_total:
+                    summary += f", {skipped_total} skipped (already on item"
+                    if skipped_logged:
+                        summary += f"; {skipped_logged} known from the upload log"
+                    summary += ")"
+                if skipped_replace:
+                    summary += f", {skipped_replace} not replaced"
                 self.append_status(summary + ".")
-            if log_uploads:
-                self._write_upload_log(log_lines)
+                if success_count:
+                    self.append_status(
+                        "archive.org lists new files once its tasks finish - they show as "
+                        "'processing' in Repository Files until then."
+                    )
             reporter.idle("Cancelled" if cancelled else "Idle")
+            if success_count and identifier == self.current_identifier:
+                self.after(0, self._refresh_remote_view)
+                self._refresh_task_summary(identifier)
 
         self.cancel_event.clear()
         self._set_transfer_running(True)
         threading.Thread(target=worker, daemon=True).start()
+
+    def _ask_overwrite_from_worker(self, identifier, paths):
+        """Ask (on the Tk thread) whether to replace existing files; blocks the
+        calling worker until answered. Returns 'replace', 'skip' or 'cancel'."""
+        answer = {"choice": "cancel"}
+        done = threading.Event()
+
+        def ask():
+            try:
+                answer["choice"] = OverwriteDialog(self, identifier, paths).show()
+            except Exception as exc:  # never leave the worker hanging
+                self.append_status(f"Overwrite prompt failed ({exc}); upload cancelled.")
+                answer["choice"] = "cancel"
+            finally:
+                done.set()
+
+        self.after(0, ask)
+        done.wait()
+        return answer["choice"]
 
     def _start_download(self, identifier, selected_files, destination_dir):
         self.append_status(f"Starting download of {len(selected_files)} file(s) to '{destination_dir}'.")
@@ -2243,7 +2547,13 @@ class IAInteractGUI(tk.Tk):
             + ("" if queue_derive else " (derivative generation disabled)")
             + "..."
         )
-        extra_headers = None if queue_derive else {"x-archive-queue-derive": "0"}
+        extra_headers = {} if queue_derive else {"x-archive-queue-derive": "0"}
+        extra_headers.update(self._keep_old_headers())
+        # mediatype + collection can only be set on the item's FIRST upload
+        # (live-verified: a later mediatype patch answers 400 "Not authorized
+        # to update mediatype" and fails the whole all-or-nothing patch).
+        creation_headers, patch_metadata = ia_s3.split_creation_metadata(metadata)
+        run_state = {"log": bool(log_uploads)}
 
         def worker():
             # Re-verify availability at run time: for a queued creation the
@@ -2263,84 +2573,292 @@ class IAInteractGUI(tk.Tk):
             skipped_count = 0
             reporter = _ProgressReporter(self, len(files_to_upload), "create")
             success_count = 0
-            log_lines = []
+            created = False
             for index, (file_path, remote_rel) in enumerate(files_to_upload, start=1):
                 if self.cancel_event.is_set():
                     self.append_status("Repository creation cancelled by user.")
                     break
                 if skip_existing and is_duplicate_upload(file_path, remote_info.get(remote_rel)):
                     skipped_count += 1
-                    log_lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {identifier} | {remote_rel} | skipped (identical)")
                     self.append_status(f"Skipped (already on item, identical): {remote_rel}")
                     success_count += 1  # counts toward the item being complete
+                    created = True
                     continue
+                headers = dict(extra_headers)
+                if not created:
+                    headers.update(creation_headers)
+                result = {}
                 ok, detail = self.upload_single_file(
                     identifier, file_path, remote_rel, "", reporter, index,
-                    extra_headers=extra_headers,
+                    extra_headers=headers, result=result,
                 )
                 self.append_status(detail)
                 reporter.finish_file()
                 if ok:
+                    created = True
                     success_count += 1
-                log_lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {identifier} | {remote_rel} | {'uploaded' if ok else 'FAILED'}")
+                    self._note_recent_change(identifier, added={remote_rel: result.get("md5", "")})
+                    self._log_transfer(
+                        run_state, identifier, remote_rel, ia_upload_log.STATUS_UPLOADED,
+                        size=result.get("size"), md5=result.get("md5"), local_path=file_path,
+                    )
+                else:
+                    status = (ia_upload_log.STATUS_CANCELLED if self.cancel_event.is_set()
+                              else ia_upload_log.STATUS_FAILED)
+                    self._log_transfer(run_state, identifier, remote_rel, status, local_path=file_path)
             cancelled = self.cancel_event.is_set()
-            if cancelled:
+            total = len(files_to_upload)
+            if not created:
+                # nothing reached archive.org: there is no item to describe
                 self._set_transfer_running(False)
-                reporter.idle("Cancelled")
+                if not cancelled:
+                    self.append_status(
+                        f"Repository creation failed: 0/{total} files uploaded, so '{identifier}' "
+                        "was not created. Fix the errors above and try again."
+                    )
+                reporter.idle("Cancelled" if cancelled else "Idle")
                 return
-            if success_count < len(files_to_upload):
-                self._set_transfer_running(False)
+            # The item exists and already carries the metadata sent with its
+            # first upload. What did not fit in headers is patched now - also
+            # when some files failed (issue #9: an incomplete creation used to
+            # skip the metadata entirely and leave the item blank).
+            metadata_note = "metadata set with the first upload"
+            if patch_metadata and not cancelled:
                 self.append_status(
-                    f"Repository creation incomplete: {success_count}/{len(files_to_upload)} files uploaded; metadata not submitted."
+                    "Submitting remaining metadata (" + ", ".join(sorted(patch_metadata)) + ")..."
                 )
-                reporter.idle("Idle")
-                return
-            self.append_status("All files uploaded - submitting item metadata...")
-            # JSON-Patch write API (the old form POST wrote nothing - issue #9).
-            ok, detail = ia_metadata.write_item_metadata(
-                identifier, metadata, self.access_key, self.secret_key,
-                proxies=self._proxies(),
-            )
-            if ok:
+                ok, detail = False, ""
+                for attempt in range(1, 7):
+                    ok, detail = ia_metadata.write_item_metadata(
+                        identifier, patch_metadata, self.access_key, self.secret_key,
+                        proxies=self._proxies(),
+                    )
+                    if ok or self.cancel_event.is_set() or attempt == 6:
+                        break
+                    # a brand-new item can take a minute to exist for the metadata API
+                    self.append_status(f"Metadata not accepted yet ({detail}) - retrying in 30s ({attempt}/5)")
+                    deadline = time.time() + 30
+                    while time.time() < deadline and not self.cancel_event.is_set():
+                        time.sleep(0.2)
+                if ok:
+                    metadata_note = "metadata saved"
+                else:
+                    metadata_note = "some metadata NOT saved"
+                    self.append_status(
+                        f"These metadata fields were not saved for '{identifier}': "
+                        + ", ".join(sorted(patch_metadata)) + f" ({detail}). "
+                        "Add them later with Edit Repository -> Edit Metadata."
+                    )
+            if cancelled:
                 self.append_status(
-                    f"Repository '{identifier}' created with {success_count} file(s) and metadata."
+                    f"Repository '{identifier}' exists with {success_count}/{total} file(s) "
+                    f"({metadata_note}); creation was cancelled."
+                )
+            elif success_count < total:
+                self.append_status(
+                    f"Repository '{identifier}' created, but only {success_count}/{total} files "
+                    f"uploaded ({metadata_note}). Send the rest with Upload: Skip existing "
+                    "leaves out the files that already made it."
                 )
             else:
                 self.append_status(
-                    f"Files uploaded but metadata was not saved for '{identifier}': {detail}"
+                    f"Repository '{identifier}' created with {success_count} file(s) ({metadata_note})."
                 )
             self._set_transfer_running(False)
             self.after(0, self.load_repository_files)
-            reporter.idle("Idle")
-            if log_uploads:
-                self._write_upload_log(log_lines)
+            reporter.idle("Cancelled" if cancelled else "Idle")
 
         self.cancel_event.clear()
         self._set_transfer_running(True)
         threading.Thread(target=worker, daemon=True).start()
 
-    def _set_remote_files(self, files):
-        self.remote_files = files
-        self._remote_expanded.clear()  # fresh listing: folders start collapsed
-        self.remote_tree_rows = build_file_tree_rows(files)
+    # ------------------------------------------------------------------
+    # Repository Files viewer: listing + "processing" overlay + Edit mode
+    # ------------------------------------------------------------------
+
+    def _set_remote_files(self, files, info=None, keep_expanded=False):
+        self.remote_files = list(files)
+        self.remote_file_info = dict(info or {})
+        if not keep_expanded:
+            self._remote_expanded.clear()  # fresh listing: folders start collapsed
+        self._reconcile_recent_changes()
+        plan = self.edit_plan
+        if plan is not None:
+            if plan.identifier == self.current_identifier:
+                dropped = plan.rebase(
+                    self._base_view_files(), self._file_sources(), self._processing_paths()
+                )
+                for item in dropped:
+                    self.append_status(f"Pending change dropped: {item}")
+            else:
+                self._leave_edit_mode()
+        self._refresh_remote_view()
+        self._schedule_processing_poll()
+
+    # --- recent changes archive.org has accepted but not yet listed -------
+
+    def _note_recent_change(self, identifier, added=None, removed=None):
+        """Remember accepted changes until archive.org's listing shows them
+        (called from worker threads)."""
+        with self._recent_lock:
+            entry = self._recent_changes.setdefault(identifier, {"added": {}, "removed": set()})
+            for path, md5 in (added or {}).items():
+                entry["added"][path] = md5 or ""
+                entry["removed"].discard(path)
+            for path in removed or ():
+                entry["removed"].add(path)
+                entry["added"].pop(path, None)
+
+    def _reconcile_recent_changes(self):
+        """Drop overlay entries the current listing now reflects."""
+        identifier = self.current_identifier
+        with self._recent_lock:
+            entry = self._recent_changes.get(identifier)
+            if not entry:
+                return
+            listed = set(self.remote_files)
+            for path, md5 in list(entry["added"].items()):
+                info = self.remote_file_info.get(path)
+                if info is not None and (not md5 or not info.get("md5") or info.get("md5") == md5):
+                    del entry["added"][path]
+            for path in list(entry["removed"]):
+                if path not in listed:
+                    entry["removed"].discard(path)
+            if not entry["added"] and not entry["removed"]:
+                del self._recent_changes[identifier]
+
+    def _recent_for_current(self):
+        with self._recent_lock:
+            entry = self._recent_changes.get(self.current_identifier) or {}
+            return dict(entry.get("added") or {}), set(entry.get("removed") or ())
+
+    def _base_view_files(self):
+        """What the item holds as far as IA Interact knows: archive.org's
+        listing plus accepted-but-unprocessed adds, minus pending removals."""
+        added, removed = self._recent_for_current()
+        files = [path for path in self.remote_files if path not in removed]
+        listed = set(files)
+        files.extend(path for path in added if path not in listed)
+        return files
+
+    def _processing_paths(self):
+        added, _removed = self._recent_for_current()
+        return set(added)
+
+    def _file_sources(self):
+        return {path: (info or {}).get("source") or "" for path, info in self.remote_file_info.items()}
+
+    def _schedule_processing_poll(self):
+        """While accepted changes are still unlisted, re-check every 30 s."""
+        if getattr(self, "_processing_poll_pending", False):
+            return
+        added, removed = self._recent_for_current()
+        if not added and not removed:
+            return
+        self._processing_poll_pending = True
+
+        def poll():
+            self._processing_poll_pending = False
+            if self._edit_apply_running or not self.current_identifier:
+                self._schedule_processing_poll()
+                return
+            added_now, removed_now = self._recent_for_current()
+            if added_now or removed_now:
+                self.load_repository_files(quiet=True)
+
+        self.after(30000, poll)
+
+    def _refresh_task_summary(self, identifier):
+        """Show archive.org's task counts for the item (needs the keys)."""
+        if not identifier or ia_metadata is None or not self.access_key:
+            return
+        access_key, secret_key, proxies = self.access_key, self.secret_key, self._proxies()
+
+        def worker():
+            summary = ia_metadata.read_task_summary(identifier, access_key, secret_key, proxies=proxies)
+            limit = ia_s3.check_limit(access_key, identifier, proxies=proxies)
+            try:
+                self.after(0, lambda: self._show_task_summary(identifier, summary, limit))
+            except (RuntimeError, tk.TclError):
+                pass  # window closed while the request was in flight
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_task_summary(self, identifier, summary, limit=None):
+        if identifier != self.current_identifier or self.remote_tasks_label is None:
+            return
+        parts = []
+        if summary:
+            queued = int(summary.get("queued") or 0)
+            running = int(summary.get("running") or 0)
+            errors = int(summary.get("error") or 0)
+            if queued or running:
+                parts.append(f"archive.org: {queued} task(s) queued, {running} running for this item "
+                             "- new/changed files appear when they finish")
+            if errors:
+                parts.append(f"{errors} archive.org task(s) in error for this item (click to open its history)")
+        rationing = ia_s3.describe_limit(limit)
+        if rationing:
+            parts.append(rationing + " - S3 requests are retried with longer waits")
+        self._task_summary_text = "  |  ".join(parts)
+        self.remote_tasks_label.configure(text=self._task_summary_text)
+
+    def _open_item_history(self, event=None):
+        if self.current_identifier:
+            webbrowser.open(f"https://archive.org/history/{self.current_identifier}")
+
+    # --- rendering ---------------------------------------------------------
+
+    def _edit_active(self):
+        return bool(self.edit_mode_var.get()) and self.edit_plan is not None
+
+    def _refresh_remote_view(self):
+        if self._edit_active():
+            self.remote_view_paths = self.edit_plan.view_paths()
+        else:
+            self.remote_view_paths = self._base_view_files()
+        self.remote_tree_rows = build_file_tree_rows(self.remote_view_paths)
         self._render_remote_rows()
+
+    def _row_annotation(self, path):
+        """(kind, text) for a view path (Edit-mode plan or processing overlay)."""
+        if self._edit_active():
+            return self.edit_plan.annotation(path)
+        if path in self._processing_paths():
+            return ("processing", "processing on archive.org")
+        return (None, "")
 
     def _render_remote_rows(self):
         """Draw the repository file list.
 
         Folder view: a collapsible tree (folders first, contents indented,
-        double-click a folder to collapse/expand). Flat view: a plain sorted
-        file list.
+        click [+]/[-] or double-click a folder to collapse/expand). Flat
+        view: a plain sorted list. Rows with pending Edit-mode changes or
+        still being processed by archive.org are tagged and coloured.
         """
-        self.remote_listbox.delete(0, "end")
+        listbox = self.remote_listbox
+        listbox.delete(0, "end")
+        edit = self._edit_active()
+        folder_counts = self.edit_plan.pending_prefix_counts() if edit else {}
+        colors = self.EDIT_COLORS
+
         if not self.remote_tree_mode_var.get():
-            self.remote_visible_rows = [
-                {"type": "file", "label": name, "depth": 0,
-                 "file_index": index, "file_indices": [index]}
-                for index, name in enumerate(self.remote_files)
-            ]
-            for row in self.remote_visible_rows:
-                self.remote_listbox.insert("end", row["label"])
+            self.remote_visible_rows = []
+            for index, path in enumerate(self.remote_view_paths):
+                if path.endswith("/"):
+                    row = {"type": "folder", "label": path, "depth": 0, "path": path,
+                           "file_indices": [], "children": []}
+                    label = f"{path}  (new, empty)"
+                    kind = "new"
+                else:
+                    row = {"type": "file", "label": path, "depth": 0, "path": path,
+                           "file_index": index, "file_indices": [index]}
+                    kind, note = self._row_annotation(path)
+                    label = f"{path}    [{note}]" if note else path
+                self.remote_visible_rows.append(row)
+                listbox.insert("end", label)
+                if kind in colors:
+                    listbox.itemconfig("end", foreground=colors[kind])
             return
 
         def apply_collapsed(rows):
@@ -2363,13 +2881,27 @@ class IAInteractGUI(tk.Tk):
         self.remote_visible_rows = visible
         for row in visible:
             indent = "    " * row["depth"]
+            kind = None
             if row["type"] == "folder":
                 count = len(row["file_indices"])
                 plural = "s" if count != 1 else ""
                 marker = "[-]" if not row.get("collapsed") else "[+]"
-                self.remote_listbox.insert("end", f"{indent}{marker} {row['label']}  ({count} file{plural})")
+                label = f"{indent}{marker} {row['label']}  ({count} file{plural})"
+                if not count and edit:
+                    label += "  [new, empty]"
+                    kind = "new"
+                pending = folder_counts.get(row["path"], 0)
+                if pending:
+                    label += f"  [{pending} pending]"
+                    kind = kind or "move"
             else:
-                self.remote_listbox.insert("end", f"{indent}{row['label']}")
+                kind, note = self._row_annotation(row["path"])
+                label = f"{indent}{row['label']}"
+                if note:
+                    label += f"    [{note}]"
+            listbox.insert("end", label)
+            if kind in colors:
+                listbox.itemconfig("end", foreground=colors[kind])
 
     def _on_remote_select(self, event=None):
         """Selecting a folder row also selects every file it contains."""
@@ -2433,11 +2965,15 @@ class IAInteractGUI(tk.Tk):
             return None
         index = self.remote_listbox.nearest(y)
         if 0 <= index < len(self.remote_visible_rows):
+            bbox = self.remote_listbox.bbox(index)
+            if bbox and y > bbox[1] + bbox[3]:
+                return None  # click below the last row: the empty area
             return index
         return None
 
     def _show_remote_context_menu(self, event):
-        """Right-click menu on the repository file tree: quick downloads."""
+        """Right-click menu: downloads + upload target (always), staged edits
+        (Edit mode only - browse mode is read-only)."""
         index = self._remote_row_at_y(event.y)
         if index is not None and index not in self.remote_listbox.curselection():
             self.remote_listbox.selection_clear(0, "end")
@@ -2452,207 +2988,100 @@ class IAInteractGUI(tk.Tk):
             menu.grab_release()
 
     def _build_remote_context_menu(self, clicked_index=None):
-        """Build the right-click download menu.
-
-        The primary entry targets the clicked row (file or whole folder);
-        "Download Selected" is offered when the selection contains files
-        beyond that target.
-        """
-        if not self.remote_files:
-            return None
-        selection = list(self.remote_listbox.curselection())
-        if not selection and clicked_index is None:
+        edit = self._edit_active()
+        if not self.remote_view_paths and not edit:
             return None
         menu = self._make_dark_menu()
-        primary_index = None
+        row = None
         if clicked_index is not None and 0 <= clicked_index < len(self.remote_visible_rows):
-            primary_index = clicked_index
-        elif len(selection) == 1 and 0 <= selection[0] < len(self.remote_visible_rows):
-            primary_index = selection[0]
-        if primary_index is not None:
-            row = self.remote_visible_rows[primary_index]
+            row = self.remote_visible_rows[clicked_index]
+        selected = self._selected_remote_files()
+        primary_paths = set()
+        if row is not None:
             if row["type"] == "folder":
-                menu.add_command(
-                    label="Download This Folder",
-                    command=lambda: self._download_remote_row(primary_index),
-                )
+                primary_paths = {self.remote_view_paths[i] for i in row["file_indices"]}
+                if row["file_indices"]:
+                    menu.add_command(label="Download This Folder",
+                                     command=lambda: self._download_remote_row(clicked_index))
             else:
-                menu.add_command(
-                    label="Download This File",
-                    command=lambda: self._download_remote_row(primary_index),
-                )
-        selected_files = self._selected_remote_files()
-        if selection and selected_files:
-            target_paths = set()
-            if primary_index is not None:
-                row = self.remote_visible_rows[primary_index]
-                if row["type"] == "folder":
-                    target_paths = {self.remote_files[i] for i in row["file_indices"]}
-                else:
-                    target_paths = {self.remote_files[row["file_index"]]}
-            if any(path not in target_paths for path in selected_files):
-                count = len(selected_files)
-                plural = "s" if count != 1 else ""
-                if menu.index("end") is not None:
-                    menu.add_separator()
-                menu.add_command(
-                    label=f"Download Selected ({count} file{plural})",
-                    command=self.download_selected_repository_files,
-                )
-        if selected_files:
-            count = len(selected_files)
-            plural = "s" if count != 1 else ""
+                primary_paths = {row["path"]}
+                menu.add_command(label="Download This File",
+                                 command=lambda: self._download_remote_row(clicked_index))
+        if selected and any(path not in primary_paths for path in selected):
+            count = len(selected)
+            menu.add_command(
+                label=f"Download Selected ({count} file{'s' if count != 1 else ''})",
+                command=self.download_selected_repository_files,
+            )
+
+        if row is not None:
+            folder = row["path"] if row["type"] == "folder" else ia_edit_plan.parent_dir(row["path"])
             if menu.index("end") is not None:
                 menu.add_separator()
+            shown = folder.rstrip("/") or "(item root)"
             menu.add_command(
-                label=f"Delete Selected ({count} file{plural})...",
-                command=self._delete_selected_remote,
+                label=f"Upload Into This Folder  (Upload to: {shown})",
+                command=lambda: self._set_upload_target(folder),
             )
-            menu.add_command(label="Move Selected...", command=self._move_selected_remote)
+            menu.add_command(label="Copy Repository Path",
+                             command=lambda: self._copy_to_clipboard(row["path"]))
+
+        if not edit:
+            if menu.index("end") is not None:
+                menu.add_separator()
+            menu.add_command(label="Edit Mode (rename, move, replace, delete)...",
+                             command=self._enter_edit_mode)
+            return menu
+
+        if menu.index("end") is not None:
+            menu.add_separator()
+        plan = self.edit_plan
+        if row is not None and row["type"] == "folder":
+            folder = row["path"]
+            count = len(row["file_indices"])
+            menu.add_command(label="Rename Folder...", command=lambda: self._edit_rename_row(clicked_index))
+            menu.add_command(label="Move Folder To...", command=lambda: self._edit_move_items([folder]))
+            menu.add_command(label="Upload Files Into This Folder...",
+                             command=lambda: self._edit_upload_files_into(folder))
+            menu.add_command(label="Upload a Folder Into This Folder...",
+                             command=lambda: self._edit_upload_folder_into(folder))
+            menu.add_command(label="New Subfolder...", command=lambda: self._edit_new_folder(folder))
+            menu.add_command(label=f"Delete Folder ({count} file{'s' if count != 1 else ''})",
+                             command=lambda: self._edit_delete_items([folder]))
+        elif row is not None:
+            path = row["path"]
+            if plan.is_deleted_view_path(path):
+                menu.add_command(label="Undo Delete", command=lambda: self._edit_undo_key(("delete", path)))
+            else:
+                menu.add_command(label="Rename...   (F2)", command=lambda: self._edit_rename_row(clicked_index))
+                menu.add_command(label="Move To...", command=lambda: self._edit_move_items([path]))
+                menu.add_command(label="Replace With Local File...",
+                                 command=lambda: self._edit_replace_path(path))
+                menu.add_command(label="Delete   (Del)", command=lambda: self._edit_delete_items([path]))
+        items = self._selected_remote_items()
+        if len(items) > 1 or (items and row is None):
+            count = len(self._selected_remote_files())
+            menu.add_separator()
+            menu.add_command(label="Move Selected To...", command=lambda: self._edit_move_items(items))
+            menu.add_command(label=f"Delete Selected ({count} file{'s' if count != 1 else ''})",
+                             command=lambda: self._edit_delete_items(items))
+        menu.add_separator()
+        menu.add_command(label="New Folder at Item Root...", command=lambda: self._edit_new_folder(""))
+        menu.add_command(label="Upload Files to Item Root...", command=lambda: self._edit_upload_files_into(""))
+        menu.add_command(label="Edit Metadata...", command=self._open_metadata_editor)
         return menu
 
-    def _delete_selected_remote(self):
-        identifier = self.current_identifier
-        if not identifier:
-            messagebox.showerror("Delete", "Load a repository first.")
-            return
-        files = self._selected_remote_files()
-        if not files:
-            messagebox.showerror("Delete", "Select one or more repository files first.")
-            return
-        if not messagebox.askyesno(
-            "Delete", f"Delete {len(files)} file(s) from '{identifier}'?\nThis cannot be undone.",
-            parent=self,
-        ):
-            return
-        self._submit_ia_action(
-            "delete",
-            f"delete {len(files)} file(s) from '{identifier}'",
-            lambda: self._start_remote_file_ops(identifier, "delete", files),
+    def _set_upload_target(self, folder):
+        self.target_directory_var.set(ia_edit_plan.norm_path(folder))
+        self.append_status(
+            f"Upload to set to '{ia_edit_plan.norm_path(folder) or '(item root)'}' - "
+            "Upload sends the Local Files list there."
         )
 
-    def _move_selected_remote(self):
-        identifier = self.current_identifier
-        if not identifier:
-            messagebox.showerror("Move", "Load a repository first.")
-            return
-        files = self._selected_remote_files()
-        if not files:
-            messagebox.showerror("Move", "Select one or more repository files first.")
-            return
-        target_dir = simpledialog.askstring(
-            "Move", "Target directory (blank = item root):", parent=self
-        )
-        if target_dir is None:
-            return
-        target_dir = target_dir.strip().strip("/")
-        self._submit_ia_action(
-            "move",
-            f"move {len(files)} file(s) within '{identifier}'",
-            lambda: self._start_remote_file_ops(identifier, "move", files, target_dir=target_dir),
-        )
-
-    def _start_remote_file_ops(self, identifier, op, files, target_dir=None):
-        """Run delete/move over a set of repository files (CLI-parity ops)."""
-        source_dir = ""  # each file's current folder is derived from its path
-
-        def worker():
-            ok_count = 0
-            for index, file_name in enumerate(files, start=1):
-                if self.cancel_event.is_set():
-                    self.append_status(f"{op.capitalize()} cancelled by user.")
-                    break
-                if op == "delete":
-                    ok, detail = self.delete_single_file(identifier, file_name)
-                else:
-                    ok, detail = self.move_single_file(identifier, file_name, target_dir)
-                self.append_status(detail)
-                if ok:
-                    ok_count += 1
-            cancelled = self.cancel_event.is_set()
-            self._set_transfer_running(False)
-            if not cancelled:
-                self.append_status(f"{op.capitalize()} complete: {ok_count}/{len(files)} succeeded.")
-            self.after(0, self.load_repository_files)
-
-        self.cancel_event.clear()
-        self._set_transfer_running(True)
-        threading.Thread(target=worker, daemon=True).start()
-
-    def delete_single_file(self, identifier, file_name):
-        """Delete one file from the item (S3 DELETE; CLI-parity)."""
-        delete_url = f"https://s3.us.archive.org/{identifier}/{quote(file_name, safe='/')}"
-        headers = {
-            "x-amz-auto-make-bucket": "1",
-            "Authorization": f"AWS {self.access_key}:{self.secret_key}",
-        }
-        attempts = self._retry_attempts()
-        last_detail = ""
-        attempt = 0
-        while True:
-            attempt += 1
-            if self.cancel_event.is_set():
-                break
-            try:
-                response = requests.delete(
-                    delete_url, headers=headers, timeout=(30, 120),
-                    proxies=self._proxies(),
-                )
-            except requests.RequestException as e:
-                last_detail = f"Delete failed for '{file_name}': {e}"
-            else:
-                if response.status_code in (200, 204):
-                    return True, f"Deleted: {file_name}"
-                last_detail = f"Delete failed for '{file_name}': {response.status_code} {response.reason}"
-                if response.status_code not in (500, 502, 503, 504):
-                    break
-            if attempts is not None and attempt >= attempts:
-                break
-            time.sleep(min(30, 2 ** attempt))
-        return False, last_detail or f"Delete failed: {file_name}"
-
-    def move_single_file(self, identifier, file_name, target_dir):
-        """Move a file within the item: copy (x-amz-copy-source) then delete
-        the original - the CLI's move flow, GUI-side."""
-        source_path = file_name
-        destination_path = f"{target_dir}/{file_name}" if target_dir else file_name
-        if destination_path == source_path:
-            return True, f"Skipped move (already at target): {file_name}"
-        copy_url = f"https://s3.us.archive.org/{identifier}/{quote(destination_path, safe='/')}"
-        headers = {
-            "x-amz-auto-make-bucket": "1",
-            "Authorization": f"AWS {self.access_key}:{self.secret_key}",
-            "x-amz-copy-source": f"/{identifier}/{source_path}",
-        }
-        attempts = self._retry_attempts()
-        last_detail = ""
-        attempt = 0
-        while True:
-            attempt += 1
-            if self.cancel_event.is_set():
-                break
-            try:
-                response = requests.put(
-                    copy_url, headers=headers, timeout=(30, 120),
-                    proxies=self._proxies(),
-                )
-            except requests.RequestException as e:
-                last_detail = f"Move failed for '{file_name}': {e}"
-            else:
-                if response.status_code in (200, 201):
-                    ok, detail = self.delete_single_file(identifier, source_path)
-                    if ok:
-                        return True, f"Moved: {source_path} -> {destination_path}"
-                    return False, (
-                        f"Copied but failed to delete original {source_path}: {detail}"
-                    )
-                last_detail = f"Move failed for '{file_name}': {response.status_code} {response.reason}"
-                if response.status_code not in (500, 502, 503, 504):
-                    break
-            if attempts is not None and attempt >= attempts:
-                break
-            time.sleep(min(30, 2 ** attempt))
-        return False, last_detail or f"Move failed: {file_name}"
+    def _copy_to_clipboard(self, text):
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.append_status(f"Copied: {text}")
 
     def _download_remote_row(self, index):
         """Right-click action: download exactly the file/folder at this row."""
@@ -2662,7 +3091,7 @@ class IAInteractGUI(tk.Tk):
         self.download_selected_repository_files()
 
     def _selected_remote_files(self):
-        """Flat file list for the current selection.
+        """Flat list of the VIEW paths of every selected file.
 
         Folder rows contribute every file they contain - including files
         hidden inside a collapsed folder.
@@ -2673,19 +3102,674 @@ class IAInteractGUI(tk.Tk):
             if not 0 <= index < len(self.remote_visible_rows):
                 continue
             row = self.remote_visible_rows[index]
-            if row["type"] == "file":
-                if row["file_index"] not in seen:
-                    seen.add(row["file_index"])
-                    selected.append(self.remote_files[row["file_index"]])
-            else:
-                for file_index in row["file_indices"]:
-                    if file_index not in seen:
-                        seen.add(file_index)
-                        selected.append(self.remote_files[file_index])
+            indices = [row["file_index"]] if row["type"] == "file" else row["file_indices"]
+            for file_index in indices:
+                if file_index not in seen and 0 <= file_index < len(self.remote_view_paths):
+                    seen.add(file_index)
+                    selected.append(self.remote_view_paths[file_index])
         return selected
+
+    def _selected_remote_items(self):
+        """Top-level selected entries: folders as 'a/b/', files as paths;
+        anything inside a selected folder is covered by that folder."""
+        items = []
+        for index in self.remote_listbox.curselection():
+            if 0 <= index < len(self.remote_visible_rows):
+                row = self.remote_visible_rows[index]
+                items.append(row["path"])
+        folders = [item for item in items if item.endswith("/")]
+        return [
+            item for item in items
+            if not any(item != folder and item.startswith(folder) for folder in folders)
+        ]
+
+    def _downloadable_paths(self, view_paths):
+        """Map view paths to paths archive.org can serve now. Returns
+        (paths, skipped) - staged uploads and unprocessed files are skipped."""
+        processing = self._processing_paths()
+        paths, skipped = [], 0
+        for path in view_paths:
+            if self._edit_active():
+                plan = self.edit_plan
+                source = path if plan.is_deleted_view_path(path) else plan.origin_of(path)
+            else:
+                source = path
+            if not source or source in processing or source not in self.remote_file_info:
+                skipped += 1
+                continue
+            paths.append(source)
+        return paths, skipped
+
+    # ------------------------------------------------------------------
+    # Edit mode
+    # ------------------------------------------------------------------
+
+    def _build_edit_panel(self, parent):
+        """Pending-changes panel under the repository tree (Edit mode only)."""
+        panel = ttk.Frame(parent, style="Card.TFrame")
+        self.edit_panel = panel
+        panel.columnconfigure(0, weight=1)
+        self.edit_header_label = ttk.Label(panel, text="Pending changes (0)", style="Card.TLabel")
+        self.edit_header_label.grid(row=0, column=0, columnspan=2, sticky="w", pady=(8, 4))
+        self.edit_changes_listbox = tk.Listbox(
+            panel, selectmode=tk.EXTENDED, exportselection=False, activestyle="none", height=5,
+        )
+        self._apply_dark_text_widget_theme(self.edit_changes_listbox)
+        self.edit_changes_listbox.grid(row=1, column=0, sticky="nsew")
+        changes_scroll = ttk.Scrollbar(panel, orient="vertical", command=self.edit_changes_listbox.yview)
+        self.edit_changes_listbox.configure(yscrollcommand=changes_scroll.set)
+        changes_scroll.grid(row=1, column=1, sticky="ns")
+        self.edit_changes_listbox.bind("<Delete>", lambda event: self._edit_undo_selected())
+
+        buttons = ttk.Frame(panel, style="Card.TFrame")
+        buttons.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        # visible buttons for the common edits (issue #21: delete must not
+        # depend on discovering the right-click menu); they act on the rows
+        # selected in the tree above, folders included
+        ttk.Button(buttons, text="Delete Selected", command=self._edit_delete_selected).pack(side="left")
+        ttk.Button(buttons, text="Rename...", command=self._edit_rename_selected).pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="Move...", command=self._edit_move_selected).pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="Edit Metadata...", command=self._open_metadata_editor).pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="New Folder...", command=lambda: self._edit_new_folder("")).pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="Undo Selected", command=self._edit_undo_selected).pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="Discard All", command=self._edit_discard_all).pack(side="left", padx=(6, 0))
+        self.edit_apply_button = ttk.Button(
+            buttons, text="Apply Changes", command=self._edit_apply, style="Accent.TButton", state="disabled",
+        )
+        self.edit_apply_button.pack(side="right")
+        ttk.Label(
+            panel,
+            text="Right-click files or folders to rename, move, replace or delete (F2 / Del work too). "
+                 "Nothing is sent to archive.org until Apply.",
+            style="MutedCard.TLabel", wraplength=int(520 * self._ui_scale), justify="left",
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        self.remote_tasks_label = ttk.Label(
+            parent, text="", style="MutedCard.TLabel", cursor="hand2",
+            wraplength=int(560 * self._ui_scale), justify="left",
+        )
+        self.remote_tasks_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.remote_tasks_label.bind("<Button-1>", self._open_item_history)
+
+    def _enter_edit_mode(self):
+        """Top-bar 'Edit Repository' / menu entry: (load and) edit the item."""
+        identifier = self.extract_repo_identifier(self.repo_var.get().strip())
+        if not identifier and not self.current_identifier:
+            messagebox.showerror("Edit Repository", "Enter a repository identifier or link first.", parent=self)
+            return
+        if identifier and identifier != self.current_identifier:
+            self.load_repository_files(enter_edit=True)
+            return
+        self.edit_mode_var.set(True)
+        self._on_edit_mode_toggled()
+
+    def _on_edit_mode_toggled(self):
+        if self.edit_mode_var.get():
+            if not self.current_identifier:
+                self.edit_mode_var.set(False)
+                messagebox.showinfo(
+                    "Edit mode", "Load a repository first (Repository field -> Load Files).", parent=self,
+                )
+                return
+            if not self.access_key or not self.secret_key:
+                self.edit_mode_var.set(False)
+                messagebox.showerror("Edit mode", "Editing needs your S3 keys - log in first.", parent=self)
+                return
+            if self.edit_plan is None or self.edit_plan.identifier != self.current_identifier:
+                self.edit_plan = ia_edit_plan.EditPlan(
+                    self.current_identifier, self._base_view_files(),
+                    self._file_sources(), self._processing_paths(),
+                )
+            self.edit_panel.grid(row=3, column=0, columnspan=2, sticky="ew")
+            self.remote_frame.configure(text=self.REMOTE_TITLE_EDIT)
+            self.append_status(
+                f"Edit mode on for '{self.current_identifier}': changes are staged and only sent when you Apply."
+            )
+            self._refresh_task_summary(self.current_identifier)
+        else:
+            plan = self.edit_plan
+            if plan is not None and plan.has_changes():
+                if not messagebox.askyesno(
+                    "Leave Edit mode",
+                    f"Discard {len(plan.changes())} pending change(s) for '{plan.identifier}'?",
+                    parent=self,
+                ):
+                    self.edit_mode_var.set(True)
+                    return
+            self._leave_edit_mode()
+            return
+        self._refresh_remote_view()
+        self._refresh_edit_panel()
+
+    def _leave_edit_mode(self):
+        self.edit_plan = None
+        self.edit_mode_var.set(False)
+        if self.edit_panel is not None:
+            self.edit_panel.grid_remove()
+        if self.remote_frame is not None:
+            self.remote_frame.configure(text=self.REMOTE_TITLE_BROWSE)
+        self._refresh_remote_view()
+
+    def _refresh_edit_panel(self):
+        if self.edit_changes_listbox is None:
+            return
+        plan = self.edit_plan
+        changes = plan.changes() if plan is not None else []
+        self._edit_change_keys = [change["key"] for change in changes]
+        self.edit_changes_listbox.delete(0, "end")
+        for change in changes:
+            self.edit_changes_listbox.insert("end", change["label"])
+            color = self.EDIT_COLORS.get(
+                {"upload": "new", "mkdir": "new", "metadata": "replace"}.get(change["kind"], change["kind"])
+            )
+            if color:
+                self.edit_changes_listbox.itemconfig("end", foreground=color)
+        actionable = plan.actionable_count() if plan is not None else 0
+        self.edit_header_label.configure(
+            text=f"Pending changes ({len(changes)})" + ("  - applying..." if self._edit_apply_running else "")
+        )
+        self.edit_apply_button.configure(
+            text=f"Apply {actionable} Change{'s' if actionable != 1 else ''}",
+            state="normal" if actionable and not self._edit_apply_running else "disabled",
+        )
+
+    def _edit_ready(self):
+        if not self._edit_active():
+            return None
+        if self._edit_apply_running:
+            messagebox.showinfo("Edit mode", "Changes are being applied - wait for that to finish.", parent=self)
+            return None
+        return self.edit_plan
+
+    def _edit_run(self, action, *args):
+        """Run a plan action; show EditError to the user; refresh on success.
+        Returns (ok, result)."""
+        try:
+            result = action(*args)
+        except EditError as exc:
+            messagebox.showwarning("Edit", str(exc), parent=self)
+            return False, None
+        self._refresh_remote_view()
+        self._refresh_edit_panel()
+        return True, result
+
+    def _edit_rename_row(self, index):
+        plan = self._edit_ready()
+        if plan is None or index is None or not 0 <= index < len(self.remote_visible_rows):
+            return
+        row = self.remote_visible_rows[index]
+        if row["type"] == "folder":
+            old = row["path"]
+            name = simpledialog.askstring(
+                "Rename Folder", f"New name for folder '{old}':",
+                initialvalue=ia_edit_plan.base_name(old), parent=self,
+            )
+            if name is None:
+                return
+            ok, _moved = self._edit_run(plan.rename_folder, old, name)
+            if ok:
+                new = ia_edit_plan.parent_dir(old) + name.strip() + "/"
+                for path in list(self._remote_expanded):
+                    if path.startswith(old):
+                        self._remote_expanded.add(new + path[len(old):])
+                self._render_remote_rows()
+        else:
+            path = row["path"]
+            name = simpledialog.askstring(
+                "Rename", f"New name for '{path}':",
+                initialvalue=ia_edit_plan.base_name(path), parent=self,
+            )
+            if name is not None:
+                self._edit_run(plan.rename_file, path, name)
+
+    def _edit_rename_selected(self):
+        selection = list(self.remote_listbox.curselection())
+        if selection and self._edit_active():
+            self._edit_rename_row(selection[0])
+
+    def _edit_move_items(self, items):
+        plan = self._edit_ready()
+        if plan is None or not items:
+            return
+        first = items[0]
+        current = ia_edit_plan.parent_dir(first.rstrip("/")) if first.endswith("/") else ia_edit_plan.parent_dir(first)
+        target = FolderPickerDialog(
+            self, "Move To", f"Move {len(items)} item(s) into folder (keeps their names):",
+            sorted(plan.projected_dirs()), initial=current.rstrip("/"),
+        ).show()
+        if target is None:
+            return
+        ok, moved = self._edit_run(plan.move_into, items, target)
+        if ok:
+            self.append_status(f"Staged: move {moved} file(s) to '{target or '(item root)'}'.")
+            for folder in ia_edit_plan.ancestor_dirs(ia_edit_plan.join_path(target, "x")):
+                self._remote_expanded.add(folder)
+            self._render_remote_rows()
+
+    def _edit_replace_path(self, path):
+        plan = self._edit_ready()
+        if plan is None:
+            return
+        local = filedialog.askopenfilename(title=f"Replace '{path}' with...", parent=self)
+        if local:
+            self._edit_run(plan.replace_file, path, os.path.normpath(local))
+
+    def _edit_upload_files_into(self, folder):
+        plan = self._edit_ready()
+        if plan is None:
+            return
+        locals_ = filedialog.askopenfilenames(
+            title=f"Upload files into '{folder or '(item root)'}'", parent=self,
+        )
+        if locals_:
+            self._edit_stage_uploads(
+                [(os.path.normpath(p), ia_edit_plan.join_path(folder, os.path.basename(p))) for p in locals_]
+            )
+
+    def _edit_upload_folder_into(self, folder):
+        plan = self._edit_ready()
+        if plan is None:
+            return
+        local_dir = filedialog.askdirectory(title=f"Upload a folder into '{folder or '(item root)'}'", parent=self)
+        if not local_dir:
+            return
+        entries, errors = enumerate_folder_files(local_dir)
+        root_name = os.path.basename(os.path.normpath(local_dir))
+        pairs = [
+            (entry["local_path"], ia_edit_plan.join_path(folder, f"{root_name}/{entry['rel']}"))
+            for entry in entries
+        ]
+        if errors:
+            self.append_status(f"Warning: {len(errors)} subfolder(s) could not be read under '{local_dir}'.")
+        if not pairs:
+            messagebox.showinfo("Upload folder", f"No files found in '{local_dir}'.", parent=self)
+            return
+        self._edit_stage_uploads(pairs)
+        self._remote_expanded.add(ia_edit_plan.norm_dir(ia_edit_plan.join_path(folder, root_name)))
+        self._render_remote_rows()
+
+    def _edit_stage_uploads(self, pairs):
+        plan = self.edit_plan
+        new = replaced = 0
+        problems = []
+        for local, dest in pairs:
+            try:
+                kind = plan.upload(local, dest)
+            except EditError as exc:
+                problems.append(str(exc))
+                continue
+            if kind == "replace":
+                replaced += 1
+            else:
+                new += 1
+        self._refresh_remote_view()
+        self._refresh_edit_panel()
+        message = f"Staged {new} new upload(s)"
+        if replaced:
+            message += f" and {replaced} replacement(s) of existing files (same path = replace)"
+        self.append_status(message + ".")
+        if problems:
+            messagebox.showwarning(
+                "Edit", f"{len(problems)} file(s) not staged:\n" + "\n".join(problems[:10]), parent=self,
+            )
+
+    def _edit_new_folder(self, parent_folder):
+        plan = self._edit_ready()
+        if plan is None:
+            return
+        name = simpledialog.askstring(
+            "New Folder", f"New folder inside '{parent_folder or '(item root)'}':", parent=self,
+        )
+        if name is None:
+            return
+        try:
+            ia_edit_plan.validate_name(name)
+        except EditError as exc:
+            messagebox.showwarning("New Folder", str(exc), parent=self)
+            return
+        folder = ia_edit_plan.norm_dir(ia_edit_plan.join_path(parent_folder, name.strip()))
+        ok, _result = self._edit_run(plan.mkdir, folder)
+        if ok:
+            for ancestor in ia_edit_plan.ancestor_dirs(folder + "x"):
+                self._remote_expanded.add(ancestor)
+            self._render_remote_rows()
+
+    def _edit_delete_items(self, items):
+        plan = self._edit_ready()
+        if plan is None or not items:
+            return
+        files = [i for i in items if not i.endswith("/") and not plan.is_deleted_view_path(i)]
+        folders = [i for i in items if i.endswith("/")]
+        try:
+            count = plan.delete(files) if files else 0
+            for folder in folders:
+                count += plan.delete_folder(folder)
+        except EditError as exc:
+            messagebox.showwarning("Delete", str(exc), parent=self)
+        else:
+            self.append_status(f"Staged: delete {count} file(s).")
+        self._refresh_remote_view()
+        self._refresh_edit_panel()
+
+    def _edit_delete_selected(self):
+        if not self._edit_active():
+            return
+        items = self._selected_remote_items()
+        if not items:
+            messagebox.showinfo(
+                "Delete", "Select the files or folders to delete in Repository Files first.", parent=self,
+            )
+            return
+        self._edit_delete_items(items)
+
+    def _edit_move_selected(self):
+        if not self._edit_active():
+            return
+        items = self._selected_remote_items()
+        if not items:
+            messagebox.showinfo(
+                "Move", "Select the files or folders to move in Repository Files first.", parent=self,
+            )
+            return
+        self._edit_move_items(items)
+
+    def _edit_undo_key(self, key):
+        plan = self._edit_ready()
+        if plan is not None:
+            self._edit_run(plan.undo, key)
+
+    def _edit_undo_selected(self):
+        plan = self._edit_ready()
+        if plan is None:
+            return
+        keys = [self._edit_change_keys[i] for i in self.edit_changes_listbox.curselection()
+                if 0 <= i < len(getattr(self, "_edit_change_keys", []))]
+        for key in keys:
+            try:
+                plan.undo(key)
+            except EditError as exc:
+                messagebox.showwarning("Undo", str(exc), parent=self)
+        self._refresh_remote_view()
+        self._refresh_edit_panel()
+
+    def _edit_discard_all(self):
+        plan = self._edit_ready()
+        if plan is None or not plan.has_changes():
+            return
+        if messagebox.askyesno("Discard All", f"Discard all {len(plan.changes())} pending change(s)?", parent=self):
+            plan.discard_all()
+            self._refresh_remote_view()
+            self._refresh_edit_panel()
+
+    def _open_metadata_editor(self):
+        plan = self._edit_ready()
+        if plan is None:
+            if not self._edit_active():
+                messagebox.showinfo("Edit Metadata", "Turn on Edit mode first.", parent=self)
+            return
+        EditRepositoryDialog(self, identifier=plan.identifier, plan=plan)
+
+    def _edit_apply(self):
+        plan = self._edit_ready()
+        if plan is None or not plan.has_changes():
+            return
+        try:
+            steps = plan.build_steps()
+        except EditError as exc:
+            messagebox.showwarning("Apply", str(exc), parent=self)
+            return
+        if not steps:
+            messagebox.showinfo(
+                "Apply", "Only empty new folders are pending - archive.org stores files, not folders. "
+                "Put files in them first.", parent=self,
+            )
+            return
+        dialog = ApplyChangesDialog(self, plan)
+        if not dialog.show():
+            return
+        identifier = plan.identifier
+        keep_old = dialog.keep_old
+        derive = dialog.derive
+        self._submit_ia_action(
+            "edit",
+            f"apply {plan.actionable_count()} change(s) to '{identifier}'",
+            lambda: self._start_apply_edits(identifier, keep_old, derive),
+        )
+
+    def _start_apply_edits(self, identifier, keep_old, derive):
+        plan = self.edit_plan
+        if plan is None or plan.identifier != identifier:
+            self.append_status(f"Apply skipped: Edit mode for '{identifier}' was closed.")
+            return
+        try:
+            steps = plan.build_steps()
+        except EditError as exc:
+            self.append_status(f"Apply stopped: {exc}")
+            return
+        if not steps:
+            return
+        self._edit_apply_running = True
+        self._refresh_edit_panel()
+        derive_headers = {} if derive else {"x-archive-queue-derive": "0"}
+        keep_headers = self._keep_old_headers(keep_old)
+        run_state = {"log": bool(self.log_txt_var.get())}
+        file_info = dict(self.remote_file_info)
+        access_key, secret_key = self.access_key, self.secret_key
+        self.append_status(f"Applying {len(steps)} step(s) to '{identifier}'...")
+
+        def worker():
+            reporter = _ProgressReporter(self, len(steps), "edit")
+            outcomes = {}
+            hopped = set()  # changes whose temporary first move already happened
+            for index, step in enumerate(steps, start=1):
+                if self.cancel_event.is_set():
+                    self.append_status("Apply cancelled by user - the remaining changes stay pending.")
+                    break
+                key = step["change"]
+                if outcomes.get(key) in ("failed", "partial"):
+                    continue  # an earlier hop of this change already failed
+                op = step["op"]
+                ok, partial = False, False
+                if op == "delete":
+                    reporter.start_file(index, f"delete {step['path']}", 0)
+                    ok, detail = self.delete_single_file(
+                        identifier, step["path"], cascade=step["cascade"], extra_headers=keep_headers,
+                    )
+                    if ok:
+                        self._note_recent_change(identifier, removed={step["path"]})
+                        self._log_transfer(run_state, identifier, step["path"], ia_upload_log.STATUS_DELETED)
+                elif op == "move":
+                    reporter.start_file(index, f"move {step['src']}", 0)
+                    ok, detail, partial = self.move_file_s3(
+                        identifier, step["src"], step["dst"], extra_headers={**derive_headers, **keep_headers},
+                    )
+                    md5 = (file_info.get(key[1]) or {}).get("md5", "")
+                    if ok or partial:
+                        self._note_recent_change(identifier, added={step["dst"]: md5})
+                    if ok:
+                        self._note_recent_change(identifier, removed={step["src"]})
+                        self._log_transfer(run_state, identifier, step["src"], ia_upload_log.STATUS_MOVED)
+                        if not step["final"]:
+                            hopped.add(key)
+                elif op == "upload":
+                    result = {}
+                    ok, detail = self.upload_single_file(
+                        identifier, step["local"], step["path"], "", reporter, index,
+                        extra_headers={**derive_headers, **keep_headers}, result=result,
+                    )
+                    if ok:
+                        self._note_recent_change(identifier, added={step["path"]: result.get("md5", "")})
+                        self._log_transfer(
+                            run_state, identifier, step["path"], ia_upload_log.STATUS_UPLOADED,
+                            size=result.get("size"), md5=result.get("md5"), local_path=step["local"],
+                        )
+                    else:
+                        self._log_transfer(run_state, identifier, step["path"], ia_upload_log.STATUS_FAILED,
+                                           local_path=step["local"])
+                else:  # metadata
+                    reporter.start_file(index, "metadata", 0)
+                    ok, detail = ia_metadata.patch_item_metadata(
+                        identifier, step["operations"], access_key, secret_key, proxies=self._proxies(),
+                    )
+                    detail = ("Metadata: " + detail) if ok else detail
+                self.append_status(detail)
+                reporter.finish_file()
+                if ok:
+                    if op != "move" or step["final"]:
+                        outcomes.setdefault(key, "done")
+                else:
+                    outcomes[key] = "partial" if (partial or key in hopped) else "failed"
+            cancelled = self.cancel_event.is_set()
+            self._set_transfer_running(False)
+            reporter.idle("Cancelled" if cancelled else "Idle")
+            self.after(0, lambda: self._apply_finished(identifier, outcomes))
+
+        self.cancel_event.clear()
+        self._set_transfer_running(True)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_finished(self, identifier, outcomes):
+        self._edit_apply_running = False
+        done = [k for k, v in outcomes.items() if v == "done"]
+        partial = [k for k, v in outcomes.items() if v == "partial"]
+        failed = [k for k, v in outcomes.items() if v == "failed"]
+        plan = self.edit_plan
+        if plan is not None and plan.identifier == identifier:
+            for key in done + partial:
+                plan.complete(key)
+            plan.rebase(self._base_view_files(), self._file_sources(), self._processing_paths())
+        summary = f"Apply finished for '{identifier}': {len(done)} change(s) applied"
+        if failed:
+            summary += f", {len(failed)} failed (still listed under Pending changes - Apply again to retry)"
+        if partial:
+            summary += (f", {len(partial)} partly applied (copied but the original could not be "
+                        "removed - see the status lines above)")
+        self.append_status(summary + ".")
+        if done:
+            self.append_status(
+                "archive.org applies changes through its task queue: Repository Files shows them as "
+                "'processing' until its listing catches up."
+            )
+        self._refresh_remote_view()
+        self._refresh_edit_panel()
+        self._refresh_task_summary(identifier)
+        self._schedule_processing_poll()
+
+    # ------------------------------------------------------------------
+    # S3 file operations (Edit mode)
+    # ------------------------------------------------------------------
+
+    def _s3_request(self, method, url, headers, describe):
+        """One S3 call with the Retries setting: transient failures (network,
+        500/502/503/504) retried; SlowDown waits longer. Returns
+        (response or None, detail)."""
+        attempts = self._retry_attempts()
+        attempt = 0
+        slow_waits = 0
+        detail = ""
+        while True:
+            attempt += 1
+            if self.cancel_event.is_set():
+                return None, f"{describe}: cancelled"
+            slowdown = False
+            try:
+                response = requests.request(method, url, headers=headers, timeout=(30, 120),
+                                            proxies=self._proxies())
+            except requests.RequestException as exc:
+                detail = f"{describe} failed: {exc}"
+            else:
+                if response.status_code in (200, 201, 204):
+                    return response, ""
+                slowdown = ia_s3.is_slowdown(response)
+                detail = f"{describe} failed: {ia_s3.s3_error_detail(response)}"
+                if response.status_code not in (500, 502, 503, 504):
+                    return None, detail
+            if slowdown and slow_waits < ia_s3.SLOWDOWN_MAX_WAITS:
+                # rationing: wait it out without using up the Retries count
+                slow_waits += 1
+                attempt -= 1
+                delay = ia_s3.retry_delay(slow_waits, True)
+            elif attempts is not None and attempt >= attempts:
+                return None, detail
+            else:
+                delay = ia_s3.retry_delay(attempt, slowdown)
+            self.append_status(f"{detail} - retrying in {delay}s")
+            deadline = time.time() + delay
+            while time.time() < deadline and not self.cancel_event.is_set():
+                time.sleep(0.2)
+
+    def delete_single_file(self, identifier, file_name, cascade=False, extra_headers=None):
+        """Delete one file from the item (S3 DELETE, answers 204).
+
+        cascade=True also removes the derivatives archive.org made from it
+        (x-archive-cascade-delete, what `ia move`/`ia delete --cascade` send).
+        """
+        headers = {"Authorization": f"AWS {self.access_key}:{self.secret_key}"}
+        if cascade:
+            headers["x-archive-cascade-delete"] = "1"
+        if extra_headers:
+            headers.update(extra_headers)
+        response, detail = self._s3_request(
+            "DELETE", ia_s3.object_url(identifier, file_name), headers, f"Delete '{file_name}'",
+        )
+        if response is not None:
+            return True, f"Deleted: {file_name}"
+        return False, detail
+
+    def move_file_s3(self, identifier, source_path, destination_path, extra_headers=None):
+        """Move/rename a file inside the item: S3 copy (x-amz-copy-source)
+        then delete the original with cascade - archive.org's `ia move`.
+        Returns (ok, detail, partial); partial = copied but original kept."""
+        if destination_path == source_path:
+            return True, f"Already at {destination_path}", False
+        headers = {
+            "Authorization": f"AWS {self.access_key}:{self.secret_key}",
+            "x-amz-copy-source": ia_s3.copy_source(identifier, source_path),
+            "x-amz-metadata-directive": "COPY",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        response, detail = self._s3_request(
+            "PUT", ia_s3.object_url(identifier, destination_path), headers,
+            f"Copy '{source_path}' -> '{destination_path}'",
+        )
+        if response is None:
+            return False, detail, False
+        delete_headers = {k: v for k, v in (extra_headers or {}).items() if k == "x-archive-keep-old-version"}
+        ok, delete_detail = self.delete_single_file(
+            identifier, source_path, cascade=True, extra_headers=delete_headers,
+        )
+        if ok:
+            return True, f"Moved: {source_path} -> {destination_path}", False
+        return False, (
+            f"Copied to '{destination_path}' but could not remove the original '{source_path}': "
+            f"{delete_detail}"
+        ), True
+
+    def _update_upload_preview(self):
+        """'Files land at: item/folder/file' under the Upload to field (#16)."""
+        if self.upload_preview_label is None:
+            return
+        identifier = (
+            self.extract_repo_identifier(self.repo_var.get().strip())
+            or self.current_identifier or "<item>"
+        )
+        target = ia_edit_plan.norm_path(self.target_directory_var.get())
+        files = [entry for entry in self.local_files if not entry.get("empty_folder")]
+        example = self._entry_remote_rel(files[0]) if files else "<file name>"
+        destination = "/".join(part for part in (identifier, target, example) if part)
+        text = f"Files land at:  {destination}"
+        if len(files) > 1:
+            text += f"   (+{len(files) - 1} more)"
+        text += (
+            "\nA file at the same path as an existing one REPLACES it (you are asked first). "
+            "Right-click a repository folder -> Upload Into This Folder to fill this in."
+        )
+        self.upload_preview_label.configure(text=text)
 
     def _refresh_local_files(self):
         self.local_listbox.delete(0, "end")
+        self._update_upload_preview()
         if self.local_tree_mode_var.get():
             self._render_local_tree()
             return
@@ -3094,46 +4178,80 @@ class IAInteractGUI(tk.Tk):
         self._warn_duplicate_targets()
         return event.action
 
-    def load_repository_files(self):
+    def load_repository_files(self, enter_edit=False, quiet=False):
         repo_value = self.repo_var.get().strip()
         identifier = self.extract_repo_identifier(repo_value)
+        if quiet and self.current_identifier:
+            identifier = self.current_identifier  # background refresh of the open item
         if not identifier:
             messagebox.showerror("Invalid repository", "Enter a valid archive.org/details/<identifier> link or identifier.")
             return
-        self.append_status(f"Loading repository files for '{identifier}'...")
+        plan = self.edit_plan
+        if plan is not None and plan.identifier != identifier:
+            if plan.has_changes() and not messagebox.askyesno(
+                "Pending changes",
+                f"'{plan.identifier}' has {len(plan.changes())} pending change(s) in Edit mode. "
+                f"Discard them and open '{identifier}'?",
+                parent=self,
+            ):
+                return
+            self._leave_edit_mode()
+        if not quiet:
+            self.append_status(f"Loading repository files for '{identifier}'...")
 
         def worker():
-            files, error = self.fetch_repository_files(identifier, proxies=self._proxies())
-            if error:
-                self.remote_listbox.after(0, lambda: self._set_remote_files([]))
-                self.append_status(error)
-                return
-            def set_files():
+            files, info, error = self.fetch_repository_listing(identifier, proxies=self._proxies())
+
+            def apply():
+                if error:
+                    if not quiet:
+                        self._set_remote_files([])
+                        self.append_status(error)
+                    return
+                same = identifier == self.current_identifier
                 self.current_identifier = identifier
-                self._set_remote_files(files)
-            self.remote_listbox.after(0, set_files)
-            self.append_status(f"Loaded {len(files)} file(s) from '{identifier}'.")
+                self._set_remote_files(files, info, keep_expanded=same)
+                if not quiet:
+                    note = ""
+                    if not files:
+                        note = " (a brand-new item can take a minute or more to appear on archive.org)"
+                    self.append_status(f"Loaded {len(files)} file(s) from '{identifier}'{note}.")
+                if enter_edit:
+                    self.edit_mode_var.set(True)
+                    self._on_edit_mode_toggled()
+                elif self._edit_active() or self._processing_paths():
+                    self._refresh_task_summary(identifier)
+                elif self.remote_tasks_label is not None:
+                    self.remote_tasks_label.configure(text="")
+
+            self.after(0, apply)
 
         threading.Thread(target=worker, daemon=True).start()
 
     @staticmethod
-    def fetch_repository_files(identifier, proxies=None):
-        url = f"https://archive.org/metadata/{identifier}"
+    def fetch_repository_listing(identifier, proxies=None):
+        """(file paths, {path: {size, md5, source}}, error) for an item.
+
+        .thumbs folders (archive.org's video thumbnail derivatives) are left
+        out of the viewer, as before.
+        """
+        url = f"https://archive.org/metadata/{quote(identifier)}"
         try:
             response = requests.get(url, timeout=(30, 120), proxies=proxies)
         except requests.RequestException as e:
-            return [], f"Repository request failed: {e}"
+            return [], {}, f"Repository request failed: {e}"
 
         if response.status_code != 200:
-            return [], f"Repository metadata error: {response.status_code} {response.reason}"
+            return [], {}, f"Repository metadata error: {response.status_code} {response.reason}"
 
         try:
             data = response.json()
         except ValueError:
-            return [], "Repository metadata response was not valid JSON."
+            return [], {}, "Repository metadata response was not valid JSON."
 
         files = []
-        for file_info in data.get("files", []):
+        info = {}
+        for file_info in (data.get("files") or []) if isinstance(data, dict) else []:
             name = file_info.get("name")
             if not name:
                 continue
@@ -3141,8 +4259,21 @@ class IAInteractGUI(tk.Tk):
             if any(part.endswith(".thumbs") for part in parts):
                 continue
             files.append(name)
+            try:
+                size = int(file_info.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            info[name] = {
+                "size": size,
+                "md5": file_info.get("md5") or "",
+                "source": file_info.get("source") or "",
+            }
+        return files, info, None
 
-        return files, None
+    @classmethod
+    def fetch_repository_files(cls, identifier, proxies=None):
+        files, _info, error = cls.fetch_repository_listing(identifier, proxies=proxies)
+        return files, error
 
     def upload_selected_local_files(self):
         repo_identifier = self.extract_repo_identifier(self.repo_var.get().strip())
@@ -3184,19 +4315,26 @@ class IAInteractGUI(tk.Tk):
             ),
         )
 
-    def upload_single_file(self, identifier, file_path, object_rel_path, directory, reporter=None, file_index=1, extra_headers=None):
+    def upload_single_file(self, identifier, file_path, object_rel_path, directory, reporter=None,
+                           file_index=1, extra_headers=None, result=None):
         """Upload one local file to the repository.
 
         object_rel_path is the repository-side path (relative to the target
         directory); it may contain '/'-separated subdirectories for files
         that were added from a folder. extra_headers adds per-call S3 headers
-        (e.g. x-archive-queue-derive for the repository-creation flow).
+        (x-archive-queue-derive, x-archive-keep-old-version, creation meta).
+
+        The bytes are MD5-hashed while they stream (no second read) and
+        compared with the ETag archive.org returns, which is the MD5 of what
+        it stored. ``result`` (optional dict) receives "md5" and "size".
         """
+        import hashlib
+
         if not os.path.isfile(file_path):
             return False, f"Skipped missing file: {file_path}"
 
         object_path = f"{directory}/{object_rel_path}" if directory else object_rel_path
-        upload_url = f"https://s3.us.archive.org/{identifier}/{quote(object_path, safe='/')}"
+        upload_url = ia_s3.object_url(identifier, object_path)
         headers = {
             "x-amz-auto-make-bucket": "1",
             "Authorization": f"AWS {self.access_key}:{self.secret_key}",
@@ -3210,11 +4348,12 @@ class IAInteractGUI(tk.Tk):
             total = 0
 
         # Retry loop (Retries selector on the Progress panel): transient
-        # failures (network errors, HTTP 500/502/503/504) are retried with
-        # exponential backoff; local file errors and other statuses are not.
+        # failures (network errors, HTTP 500/502/503/504, MD5 mismatch) are
+        # retried with backoff; local file errors and other statuses are not.
         attempts = self._retry_attempts()  # None = unlimited
         last_detail = ""
         attempt = 0
+        slow_waits = 0
         while True:
             attempt += 1
             if self.cancel_event.is_set():
@@ -3222,12 +4361,13 @@ class IAInteractGUI(tk.Tk):
             if reporter is not None:
                 # re-called per attempt: resets the byte counters
                 reporter.start_file(file_index, object_rel_path, total)
+            hasher = hashlib.md5()
+            slowdown = False
             try:
                 with open(file_path, "rb") as file_data:
-                    if reporter is not None:
-                        body = ProgressFileWrapper(file_data, reporter.add_bytes)
-                    else:
-                        body = file_data
+                    body = ProgressFileWrapper(
+                        file_data, reporter.add_bytes if reporter is not None else None, hasher,
+                    )
                     response = requests.put(
                         upload_url, headers=headers, data=body,
                         timeout=(60, 600), proxies=self._proxies(),
@@ -3238,21 +4378,46 @@ class IAInteractGUI(tk.Tk):
                 return False, f"Upload failed opening '{file_path}': {e}"
             else:
                 if response.status_code == 200:
-                    return True, f"Uploaded: {file_path} -> {object_path}"
-                last_detail = (
-                    f"Upload failed for '{file_path}' -> '{object_path}': "
-                    f"{response.status_code} {response.reason}"
-                )
-                if response.status_code not in (500, 502, 503, 504):
-                    break  # not a transient error: no point retrying
-            if attempts is not None and attempt >= attempts:
+                    sent_md5 = hasher.hexdigest()
+                    stored_md5 = ia_upload_log.etag_md5(getattr(response, "headers", None)) if ia_upload_log else ""
+                    if stored_md5 and stored_md5 != sent_md5:
+                        last_detail = (
+                            f"Upload of '{object_path}' was corrupted in transit "
+                            f"(sent MD5 {sent_md5}, archive.org stored {stored_md5}) - re-sending"
+                        )
+                    else:
+                        if result is not None:
+                            result["md5"] = stored_md5 or sent_md5
+                            result["size"] = total
+                        verified = " (MD5 verified by archive.org)" if stored_md5 else ""
+                        return True, f"Uploaded: {file_path} -> {object_path}{verified}"
+                else:
+                    slowdown = ia_s3.is_slowdown(response)
+                    last_detail = (
+                        f"Upload failed for '{file_path}' -> '{object_path}': "
+                        f"{ia_s3.s3_error_detail(response)}"
+                    )
+                    if response.status_code not in (500, 502, 503, 504):
+                        break  # not a transient error: no point retrying
+            if slowdown and slow_waits < ia_s3.SLOWDOWN_MAX_WAITS:
+                # archive.org is rationing tasks ("come back later"): wait it
+                # out WITHOUT using up the Retries count (issue #20)
+                slow_waits += 1
+                attempt -= 1
+                delay = ia_s3.retry_delay(slow_waits, True)
+                note = (f"archive.org is rationing tasks - waiting {delay}s, then retrying "
+                        f"{object_rel_path} (wait {slow_waits}/{ia_s3.SLOWDOWN_MAX_WAITS}, "
+                        "does not use up Retries)")
+            elif attempts is not None and attempt >= attempts:
                 break
-            delay = min(30, 2 ** attempt)
+            else:
+                delay = ia_s3.retry_delay(attempt, slowdown)
+                note = (f"Retrying {object_rel_path} (attempt {attempt + 1}"
+                        + (f"/{attempts}" if attempts else "") + f") in {delay}s")
+            # visible in the Status log too, not only the progress line
+            self.append_status(f"{last_detail} - {note[0].lower()}{note[1:]}")
             if reporter is not None:
-                reporter.idle(
-                    f"Retrying {object_rel_path} (attempt {attempt + 1}"
-                    + (f"/{attempts}" if attempts else "") + f") in {delay}s"
-                )
+                reporter.idle(note)
             deadline = time.time() + delay
             while time.time() < deadline and not self.cancel_event.is_set():
                 time.sleep(0.2)
@@ -3275,7 +4440,12 @@ class IAInteractGUI(tk.Tk):
             messagebox.showerror("No repository files loaded", "Load repository files first.")
             return
 
-        selected_files = self._selected_remote_files()
+        selected_files, skipped = self._downloadable_paths(self._selected_remote_files())
+        if skipped:
+            self.append_status(
+                f"{skipped} selected file(s) are not downloadable yet (staged uploads or still "
+                "processing on archive.org) - skipped."
+            )
         if not selected_files:
             messagebox.showerror(
                 "No files selected",
@@ -3369,7 +4539,56 @@ class IAInteractGUI(tk.Tk):
         return False, last_detail or f"Download failed: {file_name}"
 
 
-class DraftsDialog(tk.Toplevel):
+def _release_tk_variables(owner):
+    """Release an object's Tk variables NOW, on the Tk (main) thread.
+
+    tkinter.Variable.__del__ calls into Tcl. A destroyed dialog sits in
+    reference cycles, so its variables are freed later by the cyclic garbage
+    collector - on whatever thread happens to allocate at that moment. When
+    that is a worker thread being started, Variable.__del__ waits for the main
+    thread while the main thread waits in Thread.start() for the worker:
+    a deadlock (caught by faulthandler in the test suite, 2026-11-18). After
+    this, the deferred __del__ is a no-op on any thread.
+    """
+    found = []
+    for value in list(vars(owner).values()):
+        if isinstance(value, tk.Variable):
+            found.append(value)
+        elif isinstance(value, (list, tuple)):
+            found.extend(v for v in value if isinstance(v, tk.Variable))
+        elif isinstance(value, dict):
+            found.extend(v for v in value.values() if isinstance(v, tk.Variable))
+    for var in found:
+        tk_app = getattr(var, "_tk", None)
+        if tk_app is None:
+            continue
+        try:
+            if tk_app.getboolean(tk_app.call("info", "exists", var._name)):
+                tk_app.globalunsetvar(var._name)
+        except Exception:
+            pass
+        commands = getattr(var, "_tclCommands", None) or ()
+        for name in commands:
+            try:
+                tk_app.deletecommand(name)
+            except Exception:
+                pass
+        var._tclCommands = None
+        var._tk = None
+
+
+class _SafeToplevel(tk.Toplevel):
+    """Toplevel that releases its Tk variables on the main thread when it is
+    destroyed (see _release_tk_variables)."""
+
+    def destroy(self):
+        try:
+            super().destroy()
+        finally:
+            _release_tk_variables(self)
+
+
+class DraftsDialog(_SafeToplevel):
     """Manage saved drafts: list, apply to the main window, delete."""
 
     def __init__(self, parent):
@@ -3463,7 +4682,7 @@ class DraftsDialog(tk.Toplevel):
         self._refresh()
 
 
-class NetworkDialog(tk.Toplevel):
+class NetworkDialog(_SafeToplevel):
     """Network settings page: named proxy profiles + a live connectivity test.
 
     Profiles are stored in ~/.config/ia-interact/network.json (0600) via
@@ -3707,7 +4926,7 @@ class NetworkDialog(tk.Toplevel):
         )
 
 
-class CreateRepositoryDialog(tk.Toplevel):
+class CreateRepositoryDialog(_SafeToplevel):
     """Create a new Internet Archive item from the current Local Files list.
 
     Modeled on ia-gui's upload editor: required title / identifier /
@@ -3812,7 +5031,8 @@ class CreateRepositoryDialog(tk.Toplevel):
 
         ttk.Label(required, text="Collection *", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=(0, 6))
         self.collection_combo = ttk.Combobox(
-            required, textvariable=self.collection_var, values=[label for label, _ in IA_COLLECTIONS]
+            required, textvariable=self.collection_var,
+            values=[label for label, _ident, _mt in IA_COLLECTIONS],
         )
         self.collection_combo.grid(row=5, column=1, sticky="ew", pady=(0, 6))
 
@@ -3830,7 +5050,10 @@ class CreateRepositoryDialog(tk.Toplevel):
         )
 
         ttk.Label(optional, text="Language", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=(0, 6))
-        self.language_combo = ttk.Combobox(optional, textvariable=self.language_var, values=IA_LANGUAGES)
+        self.language_combo = ttk.Combobox(
+            optional, textvariable=self.language_var,
+            values=[label for label, _code in IA_LANGUAGES],
+        )
         self.language_combo.grid(row=2, column=1, sticky="ew", pady=(0, 6))
 
         ttk.Label(optional, text="License", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=(0, 6))
@@ -3963,9 +5186,11 @@ class CreateRepositoryDialog(tk.Toplevel):
     def _collect_metadata(self):
         collection_text = self.collection_var.get().strip()
         collection = collection_text
-        for label, ident in IA_COLLECTIONS:
+        mediatype = "data"  # archive.org's default when no mediatype is sent
+        for label, ident, item_mediatype in IA_COLLECTIONS:
             if collection_text == label:
                 collection = ident
+                mediatype = item_mediatype
                 break
         subjects = [s.strip() for s in self.subjects_var.get().split(",") if s.strip()]
         license_url = ""
@@ -3976,8 +5201,13 @@ class CreateRepositoryDialog(tk.Toplevel):
         metadata = {
             "title": self.title_var.get().strip(),
             "description": self.description_edit.get("1.0", "end").strip(),
-            "subject": ", ".join(subjects),
+            # List of tags (IA's own uploader stores subject this way; the
+            # write API keeps lists as repeatable values).
+            "subject": subjects,
             "collection": collection,
+            # Without mediatype archive.org defaults the item to 'data',
+            # which leaves video/audio items without a player.
+            "mediatype": mediatype,
         }
         creator = self.creator_var.get().strip()
         if creator:
@@ -3985,7 +5215,7 @@ class CreateRepositoryDialog(tk.Toplevel):
         date = self.date_var.get().strip()
         if date:
             metadata["date"] = date
-        language = self.language_var.get().strip()
+        language = language_to_code(self.language_var.get())
         if language:
             metadata["language"] = language
         if license_url:
@@ -4065,7 +5295,564 @@ class CreateRepositoryDialog(tk.Toplevel):
             self.destroy()  # queued: dialog closes, action runs when IA is back
 
 
-class AccountManagerDialog(tk.Toplevel):
+def _setup_modal(dialog, parent, title, min_w=420, min_h=200):
+    """Shared modal setup: dark, transient, centred on the main window."""
+    scale = getattr(parent, "_ui_scale", 1.0)
+    dialog.title(title)
+    dialog.minsize(int(min_w * scale), int(min_h * scale))
+    dialog.configure(bg=IAInteractGUI.COLOR_BG)
+    dialog.transient(parent)
+
+
+def _show_modal(dialog, parent):
+    parent.center_dialog(dialog)
+    try:
+        dialog.wait_visibility()
+    except tk.TclError:
+        pass
+    try:
+        dialog.grab_set()
+    except tk.TclError:
+        pass
+    try:
+        dialog.focus_set()
+    except tk.TclError:
+        pass
+    parent.wait_window(dialog)
+
+
+def _themed_listbox(parent_gui, master, height=8, selectmode=tk.BROWSE):
+    frame = ttk.Frame(master, style="TFrame")
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(0, weight=1)
+    listbox = tk.Listbox(frame, height=height, selectmode=selectmode, exportselection=False,
+                         activestyle="none")
+    parent_gui._apply_dark_text_widget_theme(listbox)
+    listbox.grid(row=0, column=0, sticky="nsew")
+    scroll_y = ttk.Scrollbar(frame, orient="vertical", command=listbox.yview)
+    scroll_x = ttk.Scrollbar(frame, orient="horizontal", command=listbox.xview)
+    listbox.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+    scroll_y.grid(row=0, column=1, sticky="ns")
+    scroll_x.grid(row=1, column=0, sticky="ew")
+    return frame, listbox
+
+
+class OverwriteDialog(_SafeToplevel):
+    """Issue #16: uploading onto paths that already hold DIFFERENT files is a
+    replace - say so, list them, and let the user choose."""
+
+    def __init__(self, parent, identifier, paths):
+        super().__init__(parent)
+        self.parent_gui = parent
+        self.choice = "cancel"
+        _setup_modal(self, parent, "Replace existing files?", 560, 360)
+        root = ttk.Frame(self, padding=12, style="TFrame")
+        root.pack(fill="both", expand=True)
+        count = len(paths)
+        ttk.Label(
+            root,
+            text=(f"{count} file{'s' if count != 1 else ''} already exist{'s' if count == 1 else ''} in "
+                  f"'{identifier}' with different content. Uploading will REPLACE "
+                  f"{'them' if count != 1 else 'it'}:"),
+            style="TLabel", wraplength=int(520 * getattr(parent, "_ui_scale", 1.0)), justify="left",
+        ).pack(anchor="w")
+        frame, listbox = _themed_listbox(parent, root, height=min(12, max(4, count)))
+        frame.pack(fill="both", expand=True, pady=(8, 8))
+        for path in paths:
+            listbox.insert("end", path)
+        ttk.Checkbutton(
+            root, text="Keep the old versions on archive.org (moved to the item's history/ folder)",
+            variable=parent.keep_old_var, command=parent._on_keep_old_toggled, style="TCheckbutton",
+        ).pack(anchor="w")
+        buttons = ttk.Frame(root, style="TFrame")
+        buttons.pack(fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="Cancel Upload", command=lambda: self._done("cancel")).pack(side="right")
+        ttk.Button(buttons, text="Skip These, Upload the Rest",
+                   command=lambda: self._done("skip")).pack(side="right", padx=(0, 8))
+        ttk.Button(buttons, text="Replace Them", style="Accent.TButton",
+                   command=lambda: self._done("replace")).pack(side="right", padx=(0, 8))
+        self.protocol("WM_DELETE_WINDOW", lambda: self._done("cancel"))
+
+    def _done(self, choice):
+        self.choice = choice
+        self.destroy()
+
+    def show(self):
+        _show_modal(self, self.parent_gui)
+        return self.choice
+
+
+class ApplyChangesDialog(_SafeToplevel):
+    """Review screen for Edit mode's Apply: the exact list, the destructive
+    counts, keep-backups and derive options."""
+
+    def __init__(self, parent, plan):
+        super().__init__(parent)
+        self.parent_gui = parent
+        self.confirmed = False
+        self.keep_old = bool(parent.keep_old_var.get())
+        self.derive = bool(parent.upload_derive_var.get())
+        _setup_modal(self, parent, f"Apply changes to '{plan.identifier}'", 620, 380)
+        changes = [c for c in plan.changes() if c["kind"] != "mkdir"]
+        counts = {}
+        for change in changes:
+            counts[change["kind"]] = counts.get(change["kind"], 0) + 1
+        names = (("delete", "delete"), ("move", "move/rename"), ("replace", "replace"),
+                 ("upload", "new upload"), ("metadata", "metadata update"))
+        summary = ", ".join(f"{counts[k]} {label}{'s' if counts[k] != 1 and k != 'metadata' else ''}"
+                            for k, label in names if counts.get(k))
+        root = ttk.Frame(self, padding=12, style="TFrame")
+        root.pack(fill="both", expand=True)
+        ttk.Label(root, text=f"About to send: {summary}.", style="TLabel").pack(anchor="w")
+        frame, listbox = _themed_listbox(parent, root, height=min(14, max(4, len(changes))))
+        frame.pack(fill="both", expand=True, pady=(8, 8))
+        for change in changes:
+            listbox.insert("end", change["label"])
+        if counts.get("delete") or counts.get("replace"):
+            ttk.Label(
+                root,
+                text="Deleted and replaced files are removed from the item. With the option below "
+                     "archive.org keeps the old copies under history/ (they can be restored from there).",
+                style="MutedCard.TLabel", wraplength=int(580 * getattr(parent, "_ui_scale", 1.0)),
+                justify="left",
+            ).pack(anchor="w")
+        self.keep_var = tk.BooleanVar(value=self.keep_old)
+        self.derive_var = tk.BooleanVar(value=self.derive)
+        ttk.Checkbutton(root, text="Keep backups of replaced/deleted files (history/)",
+                        variable=self.keep_var, style="TCheckbutton").pack(anchor="w", pady=(6, 0))
+        ttk.Checkbutton(root, text="Derive (let archive.org make derivatives of new/moved files)",
+                        variable=self.derive_var, style="TCheckbutton").pack(anchor="w")
+        buttons = ttk.Frame(root, style="TFrame")
+        buttons.pack(fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text=f"Apply {len(changes)} Change{'s' if len(changes) != 1 else ''}",
+                   style="Accent.TButton", command=self._apply).pack(side="right", padx=(0, 8))
+
+    def _apply(self):
+        self.confirmed = True
+        self.keep_old = bool(self.keep_var.get())
+        self.derive = bool(self.derive_var.get())
+        if self.keep_old != bool(self.parent_gui.keep_old_var.get()):
+            self.parent_gui.keep_old_var.set(self.keep_old)
+            self.parent_gui._on_keep_old_toggled()
+        self.destroy()
+
+    def show(self):
+        _show_modal(self, self.parent_gui)
+        return self.confirmed
+
+
+class FolderPickerDialog(_SafeToplevel):
+    """Pick (or type) a repository folder; '(item root)' = ''."""
+
+    ROOT_LABEL = "(item root)"
+
+    def __init__(self, parent, title, prompt, folders, initial=""):
+        super().__init__(parent)
+        self.parent_gui = parent
+        self.result = None
+        _setup_modal(self, parent, title, 480, 150)
+        root = ttk.Frame(self, padding=12, style="TFrame")
+        root.pack(fill="both", expand=True)
+        root.columnconfigure(0, weight=1)
+        ttk.Label(root, text=prompt, style="TLabel").grid(row=0, column=0, sticky="w")
+        values = [self.ROOT_LABEL] + [f.rstrip("/") for f in folders if f]
+        self.var = tk.StringVar(value=initial or self.ROOT_LABEL)
+        combo = ttk.Combobox(root, textvariable=self.var, values=values)
+        combo.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        combo.focus_set()
+        ttk.Label(root, text="Pick a folder or type a new path (a/b/c) - new folders are created by the move.",
+                  style="MutedCard.TLabel").grid(row=2, column=0, sticky="w", pady=(4, 0))
+        buttons = ttk.Frame(root, style="TFrame")
+        buttons.grid(row=3, column=0, sticky="e", pady=(10, 0))
+        ttk.Button(buttons, text="OK", style="Accent.TButton", command=self._ok).pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="left", padx=(8, 0))
+        self.bind("<Return>", lambda event: self._ok())
+        self.bind("<Escape>", lambda event: self.destroy())
+
+    def _ok(self):
+        value = self.var.get().strip()
+        if value == self.ROOT_LABEL:
+            value = ""
+        parts = [p for p in value.replace("\\", "/").split("/") if p]
+        try:
+            for part in parts:
+                ia_edit_plan.validate_name(part)
+        except EditError as exc:
+            messagebox.showwarning(self.title(), str(exc), parent=self)
+            return
+        self.result = "/".join(parts)
+        self.destroy()
+
+    def show(self):
+        _show_modal(self, self.parent_gui)
+        return self.result
+
+
+class EditRepositoryDialog(_SafeToplevel):
+    """Edit an existing item's metadata - staged into Edit mode's plan.
+
+    Loads the live metadata (or the already-staged edit), renders title /
+    description / subject tags / collection / creator / date / language /
+    license plus every other patchable key as key = value rows (list values
+    become one row per value), and stages ONLY the differences as one
+    JSON-Patch. A field the user did not touch keeps its exact original value
+    (so a 2-entry collection list or a ';'-separated subject string is never
+    rewritten by accident); clearing a field removes that key.
+
+    identifier and mediatype are read-only: archive.org rejects mediatype
+    changes (400 "Not authorized to update mediatype", live-verified).
+    """
+
+    _STANDARD_KEYS = ("title", "description", "subject", "collection",
+                      "creator", "date", "language", "licenseurl")
+
+    def __init__(self, parent, identifier="", plan=None):
+        super().__init__(parent)
+        self.parent_gui = parent
+        self.plan = plan
+        self._original = None
+        self._initial_display = {}
+        self._custom_rows = []
+        self._initial_custom = {}
+        self._identifier = identifier
+        _setup_modal(self, parent, f"Edit Metadata - {identifier}", 640, 600)
+
+        self.title_var = tk.StringVar()
+        self.subjects_var = tk.StringVar()
+        self.creator_var = tk.StringVar()
+        self.date_var = tk.StringVar()
+        self.collection_var = tk.StringVar()
+        self.language_var = tk.StringVar()
+        self.license_var = tk.StringVar()
+
+        self._build_ui()
+        parent.center_dialog(self)
+        try:
+            self.wait_visibility()
+        except tk.TclError:
+            pass
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        staged = (plan.metadata if plan is not None else None) or None
+        if staged and staged.get("original") is not None and staged.get("edited") is not None:
+            self._show(staged["original"], staged["edited"])
+            self._set_info("Showing your staged (not yet applied) metadata edit.")
+        else:
+            self.after(100, self._load)
+
+    # ---------- UI ----------
+
+    def _build_ui(self):
+        root = ttk.Frame(self, padding=12, style="TFrame")
+        root.pack(fill="both", expand=True)
+
+        item = ttk.LabelFrame(root, text="Item", padding=10, style="Card.TLabelframe")
+        item.pack(fill="x")
+        item.columnconfigure(1, weight=1)
+        ttk.Label(item, text="Identifier", style="Card.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(item, text=self._identifier, style="Card.TLabel").grid(row=0, column=1, sticky="w")
+        ttk.Label(item, text="Mediatype", style="Card.TLabel").grid(row=1, column=0, sticky="w")
+        self.mediatype_label = ttk.Label(item, text="(loading)", style="MutedCard.TLabel")
+        self.mediatype_label.grid(row=1, column=1, sticky="w")
+
+        fields = ttk.LabelFrame(root, text="Metadata", padding=10, style="Card.TLabelframe")
+        fields.pack(fill="x", pady=(8, 0))
+        fields.columnconfigure(1, weight=1)
+        row = 0
+
+        def entry_row(label, var, hint=None, widget=None):
+            nonlocal row
+            ttk.Label(fields, text=label, style="Card.TLabel").grid(row=row, column=0, sticky="w", pady=(0, 4))
+            (widget or ttk.Entry(fields, textvariable=var)).grid(row=row, column=1, sticky="ew", pady=(0, 4))
+            row += 1
+            if hint:
+                ttk.Label(fields, text=hint, style="MutedCard.TLabel").grid(row=row, column=1, sticky="w", pady=(0, 4))
+                row += 1
+
+        entry_row("Title *", self.title_var)
+        ttk.Label(fields, text="Description", style="Card.TLabel").grid(row=row, column=0, sticky="nw", pady=(0, 4))
+        self.description_edit = tk.Text(
+            fields, height=5, wrap="word", bg=IAInteractGUI.COLOR_ENTRY, fg=IAInteractGUI.COLOR_TEXT,
+            insertbackground=IAInteractGUI.COLOR_TEXT, relief="flat", highlightthickness=1,
+            highlightbackground=IAInteractGUI.COLOR_BORDER, highlightcolor=IAInteractGUI.COLOR_ACCENT,
+            padx=6, pady=4,
+        )
+        self.description_edit.grid(row=row, column=1, sticky="ew", pady=(0, 4))
+        row += 1
+        entry_row("Subject tags", self.subjects_var, "comma-separated")
+        self.collection_combo = ttk.Combobox(
+            fields, textvariable=self.collection_var,
+            values=[label for label, _ident, _mt in IA_COLLECTIONS],
+        )
+        entry_row("Collection(s)", None, "comma-separated identifiers; archive.org adds some itself (e.g. community)",
+                  widget=self.collection_combo)
+        entry_row("Creator", self.creator_var, "several creators: separate with ;")
+        entry_row("Date", self.date_var)
+        self.language_combo = ttk.Combobox(
+            fields, textvariable=self.language_var, values=[label for label, _code in IA_LANGUAGES],
+        )
+        entry_row("Language", None, widget=self.language_combo)
+        self.license_combo = ttk.Combobox(
+            fields, textvariable=self.license_var, values=[label for label, _ in IA_LICENSES],
+        )
+        entry_row("License", None, widget=self.license_combo)
+
+        custom = ttk.LabelFrame(root, text="Other metadata keys (one row per value)", padding=10,
+                                style="Card.TLabelframe")
+        custom.pack(fill="both", expand=True, pady=(8, 0))
+        canvas = tk.Canvas(custom, bg=IAInteractGUI.COLOR_PANEL, highlightthickness=0, height=140)
+        scroll = ttk.Scrollbar(custom, orient="vertical", command=canvas.yview)
+        self._custom_rows_frame = ttk.Frame(canvas, style="Card.TFrame")
+        self._custom_rows_frame.bind(
+            "<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        window = canvas.create_window((0, 0), window=self._custom_rows_frame, anchor="nw")
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="left", fill="y")
+        custom_buttons = ttk.Frame(root, style="TFrame")
+        custom_buttons.pack(fill="x", pady=(6, 0))
+        ttk.Button(custom_buttons, text="Add Row", command=self._add_custom_row).pack(side="left")
+        ttk.Label(custom_buttons, text="Clearing a field or a row's value removes that key from the item.",
+                  style="MutedCard.TLabel").pack(side="left", padx=(10, 0))
+
+        buttons = ttk.Frame(root, style="TFrame")
+        buttons.pack(fill="x", pady=(12, 0))
+        self.info_label = ttk.Label(buttons, text="Loading metadata...", style="MutedCard.TLabel")
+        self.info_label.pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="Open in Browser", command=self._open_in_browser).pack(side="right", padx=(0, 8))
+        self.stage_button = ttk.Button(buttons, text="Stage Changes", style="Accent.TButton",
+                                       command=self._stage, state="disabled")
+        self.stage_button.pack(side="right", padx=(0, 8))
+
+    def _add_custom_row(self, key="", value=""):
+        row = ttk.Frame(self._custom_rows_frame, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 3))
+        key_edit = ttk.Entry(row, width=22)
+        key_edit.configure(font="TkFixedFont")
+        key_edit.insert(0, key)
+        key_edit.pack(side="left")
+        ttk.Label(row, text=" = ", style="MutedCard.TLabel").pack(side="left")
+        value_edit = ttk.Entry(row)
+        value_edit.insert(0, value)
+        value_edit.pack(side="left", fill="x", expand=True)
+        record = (row, key_edit, value_edit)
+        ttk.Button(row, text="x", width=2, command=lambda: self._remove_custom_row(record)).pack(side="left", padx=(4, 0))
+        self._custom_rows.append(record)
+
+    def _remove_custom_row(self, record):
+        record[0].destroy()
+        if record in self._custom_rows:
+            self._custom_rows.remove(record)
+
+    def _set_info(self, text):
+        try:
+            self.info_label.configure(text=text)
+        except tk.TclError:
+            pass
+
+    # ---------- value <-> text ----------
+
+    @staticmethod
+    def _as_list(value):
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple)):
+            return [str(v) for v in value]
+        return [str(value)]
+
+    def _display(self, metadata):
+        """Text shown per standard field for a metadata dict."""
+        def label_for(table, value):
+            for entry in table:
+                if entry[1] == value and value:
+                    return entry[0]
+            return value
+
+        collections = [label_for(IA_COLLECTIONS, v) for v in self._as_list(metadata.get("collection"))]
+        languages = [label_for(IA_LANGUAGES, v) for v in self._as_list(metadata.get("language"))]
+        return {
+            "title": "; ".join(self._as_list(metadata.get("title"))),
+            "description": "\n".join(self._as_list(metadata.get("description"))),
+            "subject": ", ".join(self._as_list(metadata.get("subject"))),
+            "collection": ", ".join(collections),
+            "creator": "; ".join(self._as_list(metadata.get("creator"))),
+            "date": "; ".join(self._as_list(metadata.get("date"))),
+            "language": ", ".join(languages),
+            "licenseurl": label_for(IA_LICENSES, (self._as_list(metadata.get("licenseurl")) or [""])[0]),
+        }
+
+    def _widget_values(self):
+        return {
+            "title": self.title_var.get().strip(),
+            "description": self.description_edit.get("1.0", "end").strip(),
+            "subject": self.subjects_var.get().strip(),
+            "collection": self.collection_var.get().strip(),
+            "creator": self.creator_var.get().strip(),
+            "date": self.date_var.get().strip(),
+            "language": self.language_var.get().strip(),
+            "licenseurl": self.license_var.get().strip(),
+        }
+
+    @staticmethod
+    def _one_or_list(values):
+        return values[0] if len(values) == 1 else values
+
+    def _parse(self, key, text):
+        """Typed text -> metadata value ('' / [] means: remove the key)."""
+        if key == "subject":
+            return [s.strip() for s in re.split(r"[,;]", text) if s.strip()]
+        if key == "collection":
+            ids = []
+            for part in [p.strip() for p in text.split(",") if p.strip()]:
+                for label, ident, _mt in IA_COLLECTIONS:
+                    if part == label:
+                        part = ident
+                        break
+                ids.append(part)
+            return self._one_or_list(ids) if ids else ""
+        if key == "creator":
+            parts = [p.strip() for p in text.split(";") if p.strip()]
+            return self._one_or_list(parts) if parts else ""
+        if key == "language":
+            codes = [language_to_code(p) for p in text.split(",") if p.strip()]
+            return self._one_or_list(codes) if codes else ""
+        if key == "licenseurl":
+            for label, url in IA_LICENSES:
+                if text == label:
+                    return url
+            return text if text.lower().startswith(("http://", "https://")) else ""
+        return text
+
+    # ---------- load / show ----------
+
+    def _load(self):
+        identifier = self._identifier
+        self._set_info(f"Loading metadata for '{identifier}'...")
+
+        def worker():
+            metadata, detail = ia_metadata.read_item_metadata(identifier, proxies=self.parent_gui._proxies())
+            try:
+                self.after(0, lambda: self._load_done(metadata, detail))
+            except (RuntimeError, tk.TclError):
+                pass  # dialog closed while loading
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _load_done(self, metadata, detail):
+        if not self.winfo_exists():
+            return
+        if metadata is None:
+            self._set_info(f"Load failed: {detail}")
+            return
+        self._show(metadata, metadata)
+        self._set_info("Edit the fields, then Stage Changes (sent with Apply).")
+
+    def _show(self, original, shown):
+        self._original = dict(original)
+        self._initial_display = self._display(original)
+        self.mediatype_label.configure(text=f"{original.get('mediatype') or '?'}  (set at creation, cannot be changed)")
+        display = self._display(shown)
+        self.title_var.set(display["title"])
+        self.description_edit.delete("1.0", "end")
+        self.description_edit.insert("1.0", display["description"])
+        self.subjects_var.set(display["subject"])
+        self.collection_var.set(display["collection"])
+        self.creator_var.set(display["creator"])
+        self.date_var.set(display["date"])
+        self.language_var.set(display["language"])
+        self.license_var.set(display["licenseurl"])
+        for record in list(self._custom_rows):
+            self._remove_custom_row(record)
+        self._initial_custom = {}
+        for key, value in original.items():
+            if key in self._STANDARD_KEYS or key in ia_metadata.UNPATCHABLE_KEYS:
+                continue
+            self._initial_custom[key] = self._as_list(value)
+        for key, value in shown.items():
+            if key in self._STANDARD_KEYS or key in ia_metadata.UNPATCHABLE_KEYS:
+                continue
+            for item in self._as_list(value):
+                self._add_custom_row(key, item)
+        self.stage_button.configure(state="normal")
+
+    # ---------- stage ----------
+
+    def _collect_edited(self):
+        original = self._original or {}
+        edited = {k: v for k, v in original.items() if k in ia_metadata.UNPATCHABLE_KEYS}
+        current = self._widget_values()
+        for key in self._STANDARD_KEYS:
+            text = current[key]
+            if text == self._initial_display.get(key, ""):
+                if key in original:
+                    edited[key] = original[key]  # untouched: exact original value
+                continue
+            value = self._parse(key, text)
+            if value not in ("", [], None):
+                edited[key] = value
+        grouped = {}
+        for _row, key_edit, value_edit in self._custom_rows:
+            key = key_edit.get().strip()
+            value = value_edit.get().strip()
+            if key and value:
+                grouped.setdefault(key, []).append(value)
+        for key, values in grouped.items():
+            if key in self._STANDARD_KEYS or key in ia_metadata.UNPATCHABLE_KEYS:
+                continue
+            if values == self._initial_custom.get(key):
+                edited[key] = original[key]  # untouched: exact original value
+            else:
+                edited[key] = self._one_or_list(values)
+        return edited
+
+    def _stage(self):
+        if self._original is None:
+            return
+        edited = self._collect_edited()
+        if not edited.get("title"):
+            messagebox.showerror("Edit Metadata", "The title cannot be empty.", parent=self)
+            return
+        operations = ia_metadata.diff_metadata_changes(self._original, edited)
+        plan = self.plan
+        if not operations:
+            if plan is not None:
+                plan.set_metadata([])
+            self.parent_gui._refresh_edit_panel()
+            self._set_info("No changes compared with the item - nothing staged.")
+            return
+        keys = []
+        for op in operations:
+            key = op["path"][1:].replace("~1", "/").replace("~0", "~")
+            if key not in keys:
+                keys.append(key)
+        summary = f"{len(keys)} field change(s): " + ", ".join(keys[:6]) + ("..." if len(keys) > 6 else "")
+        if any(op["path"] == "/collection" for op in operations):
+            if not messagebox.askyesno(
+                "Collection change",
+                "Changing the collection moves the item to another collection on archive.org. Stage it?",
+                parent=self,
+            ):
+                return
+        if plan is not None:
+            plan.set_metadata(operations, summary, original=self._original, edited=edited)
+            self.parent_gui._refresh_edit_panel()
+            self.parent_gui.append_status(f"Staged metadata edit for '{self._identifier}': {summary}.")
+        self.destroy()
+
+    def _open_in_browser(self):
+        try:
+            webbrowser.open(f"https://archive.org/details/{self._identifier}")
+        except Exception as exc:
+            messagebox.showerror("Browser", f"Failed to open browser: {exc}", parent=self)
+
+
+class AccountManagerDialog(_SafeToplevel):
     """Dialog to add/edit/remove saved S3 profiles, and (in switch mode) pick one to use."""
 
     def __init__(self, parent, store, on_change=None, mode="manage", switch_callback=None):
@@ -4315,7 +6102,7 @@ class AccountManagerDialog(tk.Toplevel):
             parent.append_status(message)
 
 
-class RepositoriesDialog(tk.Toplevel):
+class RepositoriesDialog(_SafeToplevel):
     """Account profile page: lists every repository (item) uploaded by an account.
 
     Uses archive.org's public search API (no credentials required): items are
@@ -4565,7 +6352,7 @@ class RepositoriesDialog(tk.Toplevel):
             messagebox.showerror("Browser", f"Failed to open browser:\n{exc}")
 
 
-class UpdateDialog(tk.Toplevel):
+class UpdateDialog(_SafeToplevel):
     """Dialog showing update status with Check Now / Download Latest / Close.
 
     Opens with the cached last-check state, then kicks a fresh check if there

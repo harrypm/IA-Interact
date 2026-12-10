@@ -15,6 +15,18 @@ A native desktop client for uploading, downloading and managing Internet Archive
 
 ## New in @TAG@
 
+- **Edit mode** — a proper way to change an existing repository: rename, move, replace, delete, upload into folders, new folders and metadata edits are **staged** in a Pending changes list (with per-change Undo) and only sent when you click **Apply**, after a review screen. The tree shows the item as it will look afterwards; applied changes show as *processing* until archive.org lists them. Outside Edit mode the repository view is read-only.
+- **Upload log now drives Skip existing (#18)** — each file's outcome is written to `uploads-log.txt` the moment it finishes, with size and the MD5 archive.org confirmed; Skip existing reads it back, so files archive.org is still processing are no longer re-uploaded and re-logged. FAILED lines never cause a skip.
+- **Overwriting is explicit (#16)** — the target folder has its own full-width **Upload to** row with a live "Files land at" preview; right-click a repository folder → **Upload Into This Folder**; uploads that would replace different files already on the item list them first (Replace / Skip / Cancel), keeping backups in `history/` by default.
+- **Upload / Download moved to the far right (#17)**, after the Derive and Skip existing options.
+- **Clearer archive.org errors** — S3 errors show archive.org's reason (e.g. task rationing: `total_tasks_queued exceeds global_limit`) and rationing waits longer before retrying; uploads are MD5-verified against archive.org's ETag.
+- **Create Repository keeps its metadata (#9)** — title, description, tags, collection and mediatype now travel with the item's first upload, so the item is described even if later files fail. Before, one failed file ended in "metadata not submitted" and a blank item.
+- **Retries during archive.org rationing (#20)** — `503 Slow Down` waits (30–120 s) no longer use up the Retries count, so uploads ride out rationing instead of failing after 30 seconds; every retry is shown in the Status log.
+- **Delete / Rename / Move buttons (#21)** — Edit mode has visible buttons for the selected files and folders (multi-select and whole folders work); no right-click needed.
+- **macOS version number (#19)** — the app bundle now carries the real version (Finder → Get Info showed 0.0.0).
+
+### In v1.2.1
+
 - **Remember-window fix** — with "Remember window size/position" enabled, the size/position you set on the Main Window is now kept after logging in (the post-login auto-fit no longer re-expands the window over your choice).
 - **Clearer expand controls** — the tree's expand/collapse markers are now square control-style **[+] / [-]** buttons; single-click the bracket to toggle, double-click the row still works.
 

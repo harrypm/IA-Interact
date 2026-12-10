@@ -37,6 +37,8 @@ See [Releases](https://github.com/harrypm/IA-Interact/releases) for self-contain
     - [8. GUI Mode (Login + File Selection)](#8-gui-mode-login--file-selection)
     - [9. Account Profiles (S3 key manager)](#9-account-profiles-s3-key-manager)
     - [10. Progress Readout](#10-progress-readout)
+    - [11. Edit Mode (staged repository edits)](#11-edit-mode-staged-repository-edits)
+    - [12. Upload Log and Skip existing](#12-upload-log-and-skip-existing)
 - [Usage](#usage)
 - [Running the Script](#running-the-script)
     - [Script Options](#script-options)
@@ -66,6 +68,8 @@ See [Releases](https://github.com/harrypm/IA-Interact/releases) for self-contain
 - **IA Status & Offline Queue (GUI):** The account bar shows a live IA: Online / IA: Offline indicator (click it to re-check). While archive.org is unreachable, upload, download and repository-creation actions are queued and start automatically once IA is back online.
 - **Network Profiles (GUI):** The **Network** menu tab (next to Help) opens the network settings page: named proxy profiles (direct / system / manual, with optional auth), a live connectivity test, and quick profile switching right from the menu; the active profile routes all GUI archive.org traffic.
 - **Drafts (GUI):** The **Drafts** menu tab saves the current upload workspace (repository field, target directory, keep-folder flag, queued local file list) as a named draft; apply drafts from the menu or the Manage Drafts page, with missing-file detection on apply.
+- **Edit Mode (GUI):** Rename, move, replace, delete and upload into folders of an existing repository, plus edit its metadata - all changes are staged in a Pending changes list and only sent to archive.org when you click Apply (see [Edit Mode](#11-edit-mode-staged-repository-edits)).
+- **Upload Log + Skip existing (GUI):** Every upload outcome is written to `~/Documents/IA-Interact/uploads-log.txt` the moment it happens, and Skip existing reads it back, so files archive.org is still processing are not uploaded twice (see [Upload Log](#12-upload-log-and-skip-existing)).
 - **Retry Amount Selector (GUI):** The Progress panel has a Retries selector (0-10); transfers retry transient failures (network errors, HTTP 500/502/503/504) with exponential backoff.
 - **Folder Upload/Download (CLI):** Upload whole folders with their structure preserved, and download a single file, a whole folder, or everything from a directory-style listing.
 - **Single Launcher:** One executable supports both modes (CLI by default, GUI via `--gui`).
@@ -303,13 +307,14 @@ Or use the unified launcher:
 GUI flow:
 1. Enter S3 access and secret keys on the login page.
 2. Enter your repository URL or identifier (for example `archive.org/details/<id>`, `archive.org/download/<id>/...`, `archive.org/metadata/<id>`, or just `<id>`), or double-click one in the **My Repositories** list in the Repository panel (auto-listed from the account's saved screenname), or click **Browse Repositories** for the full list page.
-3. Repository files (left list) are shown directory-style: folders are listed first with their contents indented, and each folder shows its file count (double-click a folder to collapse/expand it). Select individual files or a whole folder - selecting a folder selects every file it contains, so a whole folder can be downloaded in one action. Right-click a file or folder for a quick download menu (**Download This File** / **Download This Folder** / **Download Selected**).
+3. Repository files (left list) are shown directory-style: folders are listed first with their contents indented, and each folder shows its file count (double-click a folder to collapse/expand it). Select individual files or a whole folder - selecting a folder selects every file it contains, so a whole folder can be downloaded in one action. Right-click a file or folder for **Download This File** / **Download This Folder** / **Download Selected**, **Upload Into This Folder** (sets the Upload to field to that folder) and **Copy Repository Path**. Outside Edit mode the repository view is read-only; renaming, moving, replacing and deleting happen in [Edit mode](#11-edit-mode-staged-repository-edits).
 4. Add local files (right list) to upload, in any of these ways:
    - **Add Files** selects individual files.
    - **Add Folder** recursively adds every file in a folder, subfolders included.
    - Drag & drop files or whole folders from your file manager onto the Local Files panel (needs the optional `tkinterdnd2` package; otherwise the panel notes that drag & drop is unavailable).
    - When files come from a folder, subfolder structure is preserved: each file uploads to `target directory/<folder name>/<subfolders>/<file>`. Untick **Keep folder name in upload path** to upload the folder's contents directly under the target directory.
-5. Set target upload directory and run upload/download actions.
+5. Set where uploads land in the **Upload to** row (a folder inside the item; **Item root** clears it) and run upload/download actions. The line under it previews the resulting path, e.g. `Files land at: my-item/Games/Foo/0.jpg`. The **Derive** and **Skip existing** options sit before the **Upload** / **Download** buttons, which are the last controls on the right.
+   - A local file that would land on the same path as a DIFFERENT file already in the item replaces it: before anything is sent, the upload lists those files and asks **Replace Them / Skip These, Upload the Rest / Cancel Upload**. With **Window -> Keep backups of replaced/deleted files** on (default), archive.org keeps the old copy under the item's `history/files/` folder.
    - Upload can start directly from a valid repository field value.
    - Download requires a loaded repository file list.
    - Upload sends every file in the local list (use Remove Selected / Clear to trim it first); a warning is logged if two queued files would land on the same repository path.
@@ -337,6 +342,29 @@ The GUI shows a live progress readout for uploads and downloads:
 
 - A progress bar and label show the current file index (`i/N`), filename, bytes transferred / total, percentage, and speed (bytes/s). For uploads, bytes are counted as the file is streamed to the S3 endpoint; for downloads, per chunk.
 - **Cancel** stops the transfer: an in-progress download stops after the current chunk; the in-flight upload finishes, then remaining queued files are skipped. Action buttons are disabled while a transfer is running and re-enabled when it completes or is cancelled.
+
+### 11. Edit Mode (staged repository edits)
+
+Edit mode changes an existing repository without touching archive.org until you confirm.
+
+- Turn it on with **Edit Repository** (account bar), the **Edit mode** box under Repository Files, or right-click -> **Edit Mode...**. It needs a loaded repository and your S3 keys.
+- Select files or folders in the tree and use the **Delete Selected**, **Rename...** and **Move...** buttons under it (several rows or whole folders at once), or use the right-click menu.
+- Right-click a **file**: **Rename** (F2), **Move To...**, **Replace With Local File...**, **Delete** (Del). Right-click a **folder**: **Rename Folder**, **Move Folder To...**, **Upload Files / a Folder Into This Folder**, **New Subfolder**, **Delete Folder**. With several rows selected: **Move Selected To...** / **Delete Selected**. **Edit Metadata...** opens the metadata editor (title, description, subject tags, collections, creator, date, language, license and every other key, one row per value).
+- The tree shows the item as it will look after Apply: renamed/moved files at their new path (`<- from old/path`), replacements (`replace with file.ext`), new uploads (`+ upload file.ext`), deletions (`[delete]`, red) and new empty folders. Every change is listed under **Pending changes**; **Undo Selected** removes single changes, **Discard All** drops everything.
+- **Apply N Changes** shows the full list for review, with **Keep backups of replaced/deleted files (history/)** and **Derive** options, then sends the changes in a safe order: deletes, moves (in dependency order), replacements, new uploads, metadata. Failed changes stay pending so they can be retried; the Status panel says what failed and why.
+- archive.org only lists a change after its task finishes (often a minute, sometimes much longer). Applied changes show as `processing on archive.org` until then, and the list refreshes itself every 30 s. Files still processing cannot be edited yet: archive.org refuses to copy (move/rename) a file it has not finished processing.
+- Name swaps (A <-> B) are refused with an explanation: do them in two rounds (rename one to a temporary name, Apply, wait until it is listed, then finish).
+- System files archive.org manages (`<item>_meta.xml`, `_files.xml`, `_meta.sqlite`, `_archive.torrent`) cannot be edited; derivative files can only be deleted. Deleting an original also deletes its derivatives (`x-archive-cascade-delete`). An item's `mediatype` cannot be changed after creation (archive.org rejects it).
+
+### 12. Upload Log and Skip existing
+
+- Every upload outcome is appended to `~/Documents/IA-Interact/uploads-log.txt` as soon as that file finishes (not at the end of the run), so a crash or power cut keeps everything logged so far. Line format:
+  `2026-11-17 14:02:11 | my-item | Games/x/0.jpg | uploaded | size=135168 | md5=7f3d... | local=D:\x\0.jpg`
+  The MD5 is the one archive.org confirmed for the upload (its S3 ETag).
+- **Skip existing** skips a file when the log says it was uploaded to the same item and path and the local file is unchanged since (same size; not modified since, or the same MD5), or when archive.org already lists an identical file. This matters because archive.org's file list lags behind uploads: a file uploaded minutes ago is usually not listed yet.
+- Only `uploaded` lines count. `FAILED` and `cancelled` lines are kept as a record and never cause a skip; the last line for a path wins, and Edit mode writes `deleted` / `moved` lines so a removed file uploads again. Re-running a batch adds no duplicate lines for skipped files.
+- To force a re-upload, untick **Skip existing**. **Window -> Open Upload Log** opens the file; **Window -> Log uploads to .txt** turns logging off.
+- When archive.org rations new tasks (S3 `503 Slow Down`, `total_tasks_queued exceeds global_limit`), the Status panel says so and the upload waits 30-120 s and tries again. These waits do not use up the **Retries** count (up to 40 waits per file, about 75 minutes); Retries applies to real failures (network errors, HTTP 500/502/504). **Cancel** stops the waiting.
 
 
 # Usage

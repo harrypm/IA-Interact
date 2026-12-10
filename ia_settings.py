@@ -22,6 +22,10 @@ DEFAULTS = {
     "auto_expand_folders": False,   # issue #12
     "log_uploads_txt": True,        # issue #8: ALWAYS on by default; the
     "log_directory": "",            # override for the Documents subfolder
+    # Replaced/deleted files are kept by archive.org under history/files/
+    # (x-archive-keep-old-version: 1) - the default of archive.org's own
+    # `ia` tool for upload/copy/move/delete.
+    "keep_old_versions": True,
 }
 
 
